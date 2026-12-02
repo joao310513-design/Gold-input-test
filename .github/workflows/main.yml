@@ -10,19 +10,26 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Extract project ZIP
-        shell: pwsh
+      # Se o arquivo goldinput-mouse-fix.patch estiver na raiz do repositorio, aplica a correcao do mouse
+      # antes de compilar (assim basta subir o patch, sem enviar pasta por pasta pelo celular).
+      # Se a correcao ja estiver no codigo, o passo apenas avisa e segue.
+      - name: Aplicar patch do mouse (se existir)
+        shell: bash
         run: |
-          $archive = Get-ChildItem -Path $env:GITHUB_WORKSPACE -Filter 'GoldInput-pronto-GitHub.zip' -File | Select-Object -First 1
-          if (-not $archive) {
-            Write-Error 'GoldInput-pronto-GitHub.zip was not found in the repository root.'
-            exit 1
-          }
-          Expand-Archive -LiteralPath $archive.FullName -DestinationPath $env:GITHUB_WORKSPACE -Force
-          if (-not (Test-Path "$env:GITHUB_WORKSPACE\src\build.py")) {
-            Write-Error 'Project extraction failed: src/build.py was not found.'
-            exit 1
-          }
+          if [ -f goldinput-mouse-fix.patch ]; then
+            if git apply --check --ignore-whitespace goldinput-mouse-fix.patch 2>/dev/null; then
+              git apply --ignore-whitespace goldinput-mouse-fix.patch
+              echo "Patch aplicado."
+            elif git apply -R --check --ignore-whitespace goldinput-mouse-fix.patch 2>/dev/null; then
+              echo "Patch ja estava aplicado no repositorio; seguindo."
+            else
+              echo "ERRO: goldinput-mouse-fix.patch nao aplica neste repositorio."
+              git apply --check --ignore-whitespace goldinput-mouse-fix.patch || true
+              exit 1
+            fi
+          else
+            echo "Sem goldinput-mouse-fix.patch; compilando o codigo como esta."
+          fi
 
       - uses: actions/setup-python@v5
         with:
@@ -34,9 +41,23 @@ jobs:
 
       - name: Download toolchains
         shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           New-Item -ItemType Directory -Force tools | Out-Null
-          Invoke-WebRequest -Uri 'https://github.com/OpenOrbis/OpenOrbis-PS4-Toolchain/releases/download/v0.5.4/toolchain-llvm-18.tar.gz' -OutFile tools/oo.tgz
+          $repo = 'OpenOrbis/OpenOrbis-PS4-Toolchain'
+          $tag = 'v0.5.4'
+          $assets = @(gh release view $tag --repo $repo --json assets --jq '.assets[].name')
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          Write-Host "Arquivos da release ${tag}:"
+          $assets | ForEach-Object { Write-Host "  $_" }
+          $name = $assets | Where-Object { $_ -eq 'toolchain-llvm-18.tar.gz' } | Select-Object -First 1
+          if (-not $name) { $name = $assets | Where-Object { $_ -match 'llvm' -and $_ -match '\.tar\.gz$' } | Select-Object -First 1 }
+          if (-not $name) { Write-Host 'Nenhum toolchain llvm .tar.gz encontrado na release.'; exit 1 }
+          Write-Host "Baixando $name"
+          gh release download $tag --repo $repo --pattern $name --dir tools --clobber
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          Move-Item "tools/$name" tools/oo.tgz -Force
           Invoke-WebRequest -Uri 'https://github.com/mstorsjo/llvm-mingw/releases/download/20240619/llvm-mingw-20240619-ucrt-x86_64.zip' -OutFile tools/llvm.zip
           & "$env:SystemRoot\System32\tar.exe" -xzf tools/oo.tgz -C tools
           if ($LASTEXITCODE -ne 0) { exit 1 }
@@ -46,8 +67,11 @@ jobs:
         shell: pwsh
         working-directory: src
         run: |
-          $sdk = "$env:GITHUB_WORKSPACE\tools\OpenOrbis\PS4Toolchain"
+          $linkx = Get-ChildItem "$env:GITHUB_WORKSPACE\tools" -Recurse -Filter link.x | Select-Object -First 1
+          if (-not $linkx) { Write-Host 'link.x nao encontrado; conteudo de tools:'; Get-ChildItem "$env:GITHUB_WORKSPACE\tools" -Depth 2; exit 1 }
+          $sdk = $linkx.DirectoryName
           $llvm = "$env:GITHUB_WORKSPACE\tools\llvm-mingw-20240619-ucrt-x86_64\bin"
+          Write-Host "SDK: $sdk"
           python build.py --sdk $sdk --llvm $llvm
           if ($LASTEXITCODE -ne 0) { exit 1 }
           python build_installer.py --sdk $sdk --llvm $llvm
