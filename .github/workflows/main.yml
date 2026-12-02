@@ -1,47 +1,72 @@
-
 name: Build GoldInput
 
 on:
   workflow_dispatch:
   push:
-    branches:
-      - main
-      - master
 
 jobs:
   build:
-    runs-on: ubuntu-latest
-
+    runs-on: windows-latest
     steps:
-      - name: Baixar repositório
-        uses: actions/checkout@v4
-        with:
-          submodules: recursive
+      - uses: actions/checkout@v4
 
-      - name: Preparar ambiente
+      - name: Extract project ZIP
+        shell: pwsh
         run: |
-          sudo apt-get update
-          sudo apt-get install -y \
-            build-essential \
-            cmake \
-            git \
-            wget \
-            python3 \
-            python3-pip \
-            unzip \
-            p7zip-full
+          $archive = Get-ChildItem -Path $env:GITHUB_WORKSPACE -Filter 'GoldInput-mouse-fix-v3.zip' -File | Select-Object -First 1
+          if (-not $archive) {
+            Write-Error 'GoldInput-mouse-fix-v3.zip was not found in the repository root.'
+            exit 1
+          }
 
-      - name: Compilar GoldInput
-        run: |
-          cd src
-          python3 build.py
-          python3 build_installer.py
+          $extract = Join-Path $env:RUNNER_TEMP 'GoldInput-source'
+          Expand-Archive -LiteralPath $archive.FullName -DestinationPath $extract -Force
 
-      - name: Publicar arquivos compilados
-        uses: actions/upload-artifact@v4
+          $project = Join-Path $extract 'GoldInput-main'
+          if (-not (Test-Path (Join-Path $project 'src/build.py'))) {
+            Write-Error 'The ZIP does not contain GoldInput-main/src/build.py.'
+            exit 1
+          }
+
+          Copy-Item -Path (Join-Path $project '*') -Destination $env:GITHUB_WORKSPACE -Recurse -Force
+          if (-not (Test-Path "$env:GITHUB_WORKSPACE\src\build.py")) {
+            Write-Error 'Project extraction failed: src/build.py was not found.'
+            exit 1
+          }
+
+      - uses: actions/setup-python@v5
         with:
-          name: GoldInput-v3-build
+          python-version: '3.12'
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+
+      - name: Download toolchains
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force tools | Out-Null
+          Invoke-WebRequest -Uri 'https://github.com/OpenOrbis/OpenOrbis-PS4-Toolchain/releases/download/v0.5.4/toolchain-llvm-18.tar.gz' -OutFile tools/oo.tgz
+          Invoke-WebRequest -Uri 'https://github.com/mstorsjo/llvm-mingw/releases/download/20240619/llvm-mingw-20240619-ucrt-x86_64.zip' -OutFile tools/llvm.zip
+          & "$env:SystemRoot\System32\tar.exe" -xzf tools/oo.tgz -C tools
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          Expand-Archive -Path tools/llvm.zip -DestinationPath tools -Force
+
+      - name: Build plugin and installer
+        shell: pwsh
+        working-directory: src
+        run: |
+          $sdk = "$env:GITHUB_WORKSPACE\tools\OpenOrbis\PS4Toolchain"
+          $llvm = "$env:GITHUB_WORKSPACE\tools\llvm-mingw-20240619-ucrt-x86_64\bin"
+          python build.py --sdk $sdk --llvm $llvm
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          python build_installer.py --sdk $sdk --llvm $llvm
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: GoldInput-v3
           path: |
             src/build/*.pkg
-            src/build/*.prx
+            src/build/goldinput_loader.prx
           if-no-files-found: error
