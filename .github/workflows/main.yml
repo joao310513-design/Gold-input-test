@@ -10,30 +10,6 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Extract project ZIP
-        shell: pwsh
-        run: |
-          $archive = Get-ChildItem -Path $env:GITHUB_WORKSPACE -Filter 'GoldInput-mouse-fix-v3.zip' -File | Select-Object -First 1
-          if (-not $archive) {
-            Write-Error 'GoldInput-mouse-fix-v3.zip was not found in the repository root.'
-            exit 1
-          }
-
-          $extract = Join-Path $env:RUNNER_TEMP 'GoldInput-source'
-          Expand-Archive -LiteralPath $archive.FullName -DestinationPath $extract -Force
-
-          $project = Join-Path $extract 'GoldInput-main'
-          if (-not (Test-Path (Join-Path $project 'src/build.py'))) {
-            Write-Error 'The ZIP does not contain GoldInput-main/src/build.py.'
-            exit 1
-          }
-
-          Copy-Item -Path (Join-Path $project '*') -Destination $env:GITHUB_WORKSPACE -Recurse -Force
-          if (-not (Test-Path "$env:GITHUB_WORKSPACE\src\build.py")) {
-            Write-Error 'Project extraction failed: src/build.py was not found.'
-            exit 1
-          }
-
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
@@ -41,6 +17,21 @@ jobs:
       - uses: actions/setup-dotnet@v4
         with:
           dotnet-version: '8.0.x'
+
+      - name: Extract GoldInput-pronto-GitHub.zip
+        shell: pwsh
+        run: |
+          if (-not (Test-Path 'GoldInput-pronto-GitHub.zip')) {
+            Write-Error 'GoldInput-pronto-GitHub.zip not found in the repository root.'
+            exit 1
+          }
+          Remove-Item -Recurse -Force work -ErrorAction SilentlyContinue
+          Expand-Archive -Path 'GoldInput-pronto-GitHub.zip' -DestinationPath work -Force
+          if (-not (Test-Path 'work/src/build.py')) {
+            Write-Error 'work/src/build.py not found. The zip must have src directly at its root.'
+            exit 1
+          }
+          Get-ChildItem work | Format-Table Name
 
       - name: Download toolchains
         shell: pwsh
@@ -54,7 +45,7 @@ jobs:
 
       - name: Build plugin and installer
         shell: pwsh
-        working-directory: src
+        working-directory: work/src
         run: |
           $sdk = "$env:GITHUB_WORKSPACE\tools\OpenOrbis\PS4Toolchain"
           $llvm = "$env:GITHUB_WORKSPACE\tools\llvm-mingw-20240619-ucrt-x86_64\bin"
@@ -65,8 +56,7 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         with:
-          name: GoldInput-v3
+          name: GoldInput
           path: |
-            src/build/*.pkg
-            src/build/goldinput_loader.prx
-          if-no-files-found: error
+            work/src/build/*.pkg
+            work/src/build/goldinput_loader.prx
