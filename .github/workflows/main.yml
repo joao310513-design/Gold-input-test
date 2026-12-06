@@ -10,13 +10,28 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Extract GoldInput-pronto-GitHub.zip (if present in the repo root)
+      - name: Locate sources (extract GoldInput*.zip if present)
         shell: pwsh
         run: |
-          if (Test-Path 'GoldInput-pronto-GitHub.zip') {
-            Expand-Archive -Path 'GoldInput-pronto-GitHub.zip' -DestinationPath . -Force
+          $zip = Get-ChildItem -Path . -Recurse -File -Filter 'GoldInput*.zip' -ErrorAction SilentlyContinue |
+                 Where-Object { $_.FullName -notmatch '[\\/]tools[\\/]' } | Select-Object -First 1
+          if ($zip) {
+            Write-Host "Extracting $($zip.FullName)"
+            Expand-Archive -Path $zip.FullName -DestinationPath . -Force
+          } else {
+            Write-Host 'No GoldInput*.zip found; using files already in the repository.'
           }
-          if (-not (Test-Path 'src/build.py')) { Write-Error 'src/build.py not found'; exit 1 }
+          $build = Get-ChildItem -Path . -Recurse -File -Filter 'build.py' |
+                   Where-Object { Test-Path (Join-Path $_.DirectoryName 'build_installer.py') } | Select-Object -First 1
+          if (-not $build) {
+            Write-Host 'Repository contents:'
+            Get-ChildItem -Recurse -Depth 3 | Select-Object -ExpandProperty FullName
+            Write-Error 'build.py not found anywhere in the repository'
+            exit 1
+          }
+          $rel = (Resolve-Path -Relative $build.DirectoryName) -replace '\\','/' -replace '^\./',''
+          Write-Host "Source dir: $rel"
+          "SRC_DIR=$rel" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
 
       - uses: actions/setup-python@v5
         with:
@@ -38,8 +53,8 @@ jobs:
 
       - name: Build plugin and installer
         shell: pwsh
-        working-directory: src
         run: |
+          Set-Location $env:SRC_DIR
           $sdk = "$env:GITHUB_WORKSPACE\tools\OpenOrbis\PS4Toolchain"
           $llvm = "$env:GITHUB_WORKSPACE\tools\llvm-mingw-20240619-ucrt-x86_64\bin"
           python build.py --sdk $sdk --llvm $llvm
@@ -51,5 +66,5 @@ jobs:
         with:
           name: GoldInput
           path: |
-            src/build/*.pkg
-            src/build/goldinput_loader.prx
+            ${{ env.SRC_DIR }}/build/*.pkg
+            ${{ env.SRC_DIR }}/build/goldinput_loader.prx
