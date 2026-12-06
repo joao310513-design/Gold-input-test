@@ -1,62 +1,169 @@
-name: Build GoldInput
+name: Build Gold Input
 
 on:
-  workflow_dispatch:
   push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: gold-input-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   build:
-    runs-on: windows-latest
+    name: Build PS4 payload and PKG
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      GI_APP_VERSION: '00.10'
+      DEBIAN_FRONTEND: noninteractive
+
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout Gold Input
+        uses: actions/checkout@v4
 
-      - uses: actions/setup-python@v5
+      - name: Extract Gold Input ZIP automatically
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          archives=("$GITHUB_WORKSPACE"/*.zip)
+          if [[ ${#archives[@]} -ne 1 ]]; then
+            echo "Expected exactly one project ZIP in the repository root; found ${#archives[@]}." >&2
+            printf 'ZIP: %s\n' "${archives[@]}" >&2
+            exit 1
+          fi
+          mkdir -p "$RUNNER_TEMP/goldinput-source"
+          unzip -q "${archives[0]}" -d "$RUNNER_TEMP/goldinput-source"
+          PROJECT_ROOT="$(find "$RUNNER_TEMP/goldinput-source" -type f -path '*/payload/Makefile' -print -quit | xargs -r dirname | xargs -r dirname)"
+          if [[ -z "$PROJECT_ROOT" || ! -f "$PROJECT_ROOT/app/CMakeLists.txt" ]]; then
+            echo "Could not find the Gold Input project inside the ZIP." >&2
+            exit 1
+          fi
+          cp -a "$PROJECT_ROOT/." "$GITHUB_WORKSPACE/"
+          echo "Extracted project from: ${archives[0]}"
+
+      - name: Install host dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential binutils cmake ninja-build curl git wget \
+            python3 python3-pip python3-venv unzip tar xz-utils \
+            libxml2 libxml2-dev pkg-config
+
+      - name: Install LLVM 21
+        run: |
+          wget -q https://apt.llvm.org/llvm.sh
+          chmod +x llvm.sh
+          sudo ./llvm.sh 21
+          sudo apt-get install -y clang-21 lld-21 llvm-21
+
+      - name: Install OpenOrbis toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/openorbis"
+          curl -fL \
+            https://github.com/OpenOrbis/OpenOrbis-PS4-Toolchain/releases/download/v0.5.4/toolchain-llvm-18.tar.gz \
+            -o "$RUNNER_TEMP/openorbis.tar.gz"
+          tar -xzf "$RUNNER_TEMP/openorbis.tar.gz" -C "$RUNNER_TEMP/openorbis"
+          TOOLCHAIN="$(find "$RUNNER_TEMP/openorbis" -type d -name PS4Toolchain -print -quit)"
+          if [[ -z "$TOOLCHAIN" ]]; then
+            echo 'OpenOrbis PS4Toolchain directory was not found in the release archive.' >&2
+            exit 1
+          fi
+          sudo mkdir -p /opt/pacbrew/ps4
+          sudo ln -sfn "$TOOLCHAIN" /opt/pacbrew/ps4/openorbis
+          echo "OPENORBIS=/opt/pacbrew/ps4/openorbis" >> "$GITHUB_ENV"
+          test -f /opt/pacbrew/ps4/openorbis/include/stdio.h
+          test -x /opt/pacbrew/ps4/openorbis/bin/linux/create-fself
+          test -x /opt/pacbrew/ps4/openorbis/bin/linux/create-gp4
+
+      - name: Checkout ps4-kit
+        uses: actions/checkout@v4
         with:
-          python-version: '3.12'
+          repository: iHaiDeeZ/ps4-kit
+          path: ps4-kit
 
-      - uses: actions/setup-dotnet@v4
+      - name: Prepare ps4-kit build environment
+        shell: bash
+        run: |
+          set -euo pipefail
+          ln -sfn "$GITHUB_WORKSPACE/ps4-kit" "$HOME/ps4-kit"
+          mkdir -p "$HOME/ps4kit-build"/{src,build,out,logs,oelf,host-tools/bin}
+          {
+            echo "PS4_KIT=$HOME/ps4-kit"
+            echo "PSB=$HOME/ps4kit-build"
+            echo "OPENORBIS=/opt/pacbrew/ps4/openorbis"
+            echo 'CLANG_VER=21'
+            echo 'DOTNET_SYSTEM_GLOBALIZATION_INVARIANT=1'
+          } >> "$GITHUB_ENV"
+
+      - name: Build PS4 C++ runtime
+        shell: bash
+        run: |
+          set -euo pipefail
+          source "$HOME/ps4-kit/toolchain/env.sh"
+          bash "$PS4_KIT/toolchain/build-libcxx.sh"
+          bash "$PS4_KIT/toolchain/build-runtime.sh"
+          test -s "$PS4_SYSROOT/lib/libc++.a"
+          test -s "$PS4_SYSROOT/lib/libdolphinps4_rt.a"
+
+      - name: Build PS4 Payload SDK
+        shell: bash
+        run: |
+          set -euo pipefail
+          git clone --depth 1 https://github.com/Scene-Collective/ps4-payload-sdk.git "$RUNNER_TEMP/ps4-payload-sdk"
+          echo "PS4SDK=$RUNNER_TEMP/ps4-payload-sdk" >> "$GITHUB_ENV"
+          make -C "$RUNNER_TEMP/ps4-payload-sdk/libPS4" -j"$(nproc)"
+          test -f "$RUNNER_TEMP/ps4-payload-sdk/libPS4/libPS4.a"
+
+      - name: Validate project inputs
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -f payload/Makefile
+          test -f payload/source/main.c
+          test -f common/goldinput_settings.h
+          test -f app/CMakeLists.txt
+          test -f app/src/ps4_main.cpp
+          test -f app/sce_sys/icon0.png
+          test -d app/assets
+          test -f app/assets/fonts/Roboto-Regular.ttf
+
+      - name: Build Gold Input payload
+        shell: bash
+        run: |
+          set -euo pipefail
+          make -C payload clean
+          make -C payload -j"$(nproc)"
+          test -s payload/goldinput.bin
+          test -s payload/goldinput.map
+
+      - name: Setup .NET for OpenOrbis packaging tools
+        uses: actions/setup-dotnet@v4
         with:
           dotnet-version: '8.0.x'
 
-      - name: Extract GoldInput-pronto-GitHub.zip
-        shell: pwsh
+      - name: Build Gold Input PKG
+        shell: bash
         run: |
-          if (-not (Test-Path 'GoldInput-pronto-GitHub.zip')) {
-            Write-Error 'GoldInput-pronto-GitHub.zip not found in the repository root.'
-            exit 1
-          }
-          Remove-Item -Recurse -Force work -ErrorAction SilentlyContinue
-          Expand-Archive -Path 'GoldInput-pronto-GitHub.zip' -DestinationPath work -Force
-          if (-not (Test-Path 'work/src/build.py')) {
-            Write-Error 'work/src/build.py not found. The zip must have src directly at its root.'
-            exit 1
-          }
-          Get-ChildItem work | Format-Table Name
+          set -euo pipefail
+          bash app/build.sh clean
+          test -s out/GoldInput-v${GI_APP_VERSION}.pkg
 
-      - name: Download toolchains
-        shell: pwsh
-        run: |
-          New-Item -ItemType Directory -Force tools | Out-Null
-          Invoke-WebRequest -Uri 'https://github.com/OpenOrbis/OpenOrbis-PS4-Toolchain/releases/download/v0.5.4/toolchain-llvm-18.tar.gz' -OutFile tools/oo.tgz
-          Invoke-WebRequest -Uri 'https://github.com/mstorsjo/llvm-mingw/releases/download/20240619/llvm-mingw-20240619-ucrt-x86_64.zip' -OutFile tools/llvm.zip
-          & "$env:SystemRoot\System32\tar.exe" -xzf tools/oo.tgz -C tools
-          if ($LASTEXITCODE -ne 0) { exit 1 }
-          Expand-Archive -Path tools/llvm.zip -DestinationPath tools -Force
-
-      - name: Build plugin and installer
-        shell: pwsh
-        working-directory: work/src
-        run: |
-          $sdk = "$env:GITHUB_WORKSPACE\tools\OpenOrbis\PS4Toolchain"
-          $llvm = "$env:GITHUB_WORKSPACE\tools\llvm-mingw-20240619-ucrt-x86_64\bin"
-          python build.py --sdk $sdk --llvm $llvm
-          if ($LASTEXITCODE -ne 0) { exit 1 }
-          python build_installer.py --sdk $sdk --llvm $llvm
-          if ($LASTEXITCODE -ne 0) { exit 1 }
-
-      - uses: actions/upload-artifact@v4
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
         with:
-          name: GoldInput
+          name: GoldInput-PS4-v${{ env.GI_APP_VERSION }}
           path: |
-            work/src/build/*.pkg
-            work/src/build/goldinput_loader.prx
+            out/GoldInput-v*.pkg
+            payload/goldinput.bin
+            payload/goldinput.map
+          if-no-files-found: error
+          retention-days: 30
