@@ -21,18 +21,18 @@ jobs:
     runs-on: ubuntu-24.04
 
     steps:
-      # 1. Baixar o repositório
+      # 1. Baixar repositório
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      # 2. Encontrar e extrair o ZIP
+      # 2. Extrair ZIP
       - name: Extract project zip
         shell: bash
         run: |
           ZIP="$(find . -maxdepth 1 -type f -iname '*.zip' | head -n1)"
 
           if [ -z "$ZIP" ]; then
-            echo "ERRO: Nenhum ZIP encontrado na raiz."
+            echo "ERRO: Nenhum ZIP encontrado."
             exit 1
           fi
 
@@ -55,18 +55,10 @@ jobs:
 
           cp -a "$SRC"/. "$GITHUB_WORKSPACE"/
 
-          test -f app/build.sh || {
-            echo "ERRO: app/build.sh não encontrado."
-            exit 1
-          }
+          test -f app/build.sh
+          test -f payload/Makefile
 
-          test -f payload/Makefile || {
-            echo "ERRO: payload/Makefile não encontrado."
-            exit 1
-          }
-
-          echo "Projeto encontrado com sucesso!"
-          ls -la
+          echo "Projeto extraído com sucesso!"
 
       # 3. Instalar dependências
       - name: Install dependencies
@@ -107,7 +99,7 @@ jobs:
         with:
           dotnet-version: '8.0.x'
 
-      # 6. Instalar OpenOrbis via PacBrew
+      # 6. Instalar OpenOrbis
       - name: Install OpenOrbis Toolchain (PacBrew)
         shell: bash
         run: |
@@ -128,11 +120,10 @@ jobs:
 
           echo "OPENORBIS=$OPENORBIS" >> "$GITHUB_ENV"
 
-          echo "OpenOrbis instalado em: $OPENORBIS"
-          ls -la "$OPENORBIS"
-
           test -f "$OPENORBIS/cmake/ps4.cmake"
           test -f "$OPENORBIS/include/stdio.h"
+
+          echo "OpenOrbis instalado!"
 
       # 7. Preparar PS4 Kit
       - name: Setup PS4 Kit
@@ -164,17 +155,15 @@ jobs:
       - name: Build PS4 libc++
         shell: bash
         run: |
-          cd "$GITHUB_WORKSPACE"
           bash "$PS4_KIT/toolchain/build-libcxx.sh"
 
       # 9. Compilar runtime
       - name: Build PS4 runtime
         shell: bash
         run: |
-          cd "$GITHUB_WORKSPACE"
           bash "$PS4_KIT/toolchain/build-runtime.sh"
 
-      # 10. Baixar e compilar Payload SDK
+      # 10. Compilar Payload SDK
       - name: Build Payload SDK
         shell: bash
         run: |
@@ -187,12 +176,11 @@ jobs:
           make -C "$RUNNER_TEMP/ps4-payload-sdk/libPS4" \
             -j"$(nproc)"
 
-      # 11. Compilar Gold Input Payload
+      # 11. Compilar Gold Input BIN
       - name: Build Gold Input Payload
         shell: bash
         run: |
           make -C payload clean
-
           make -C payload -j"$(nproc)"
 
           if [ ! -s payload/goldinput.bin ]; then
@@ -200,9 +188,39 @@ jobs:
             exit 1
           fi
 
-          echo "Payload compilado com sucesso."
+          echo "Payload compilado com sucesso!"
 
-      # 12. Compilar aplicativo e gerar PKG
+      # 12. Desativar SMB/NFS desnecessário
+      - name: Disable unused PS4 Kit NETFS
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+
+          p = Path("app/CMakeLists.txt")
+          content = p.read_text()
+
+          needle = "include($ENV{PS4_KIT}/ps4-kit.cmake)"
+
+          if needle not in content:
+              raise SystemExit("ERRO: include do ps4-kit não encontrado.")
+
+          setting = 'set(PS4_KIT_NETFS OFF CACHE BOOL "Disable unused SMB/NFS filesystem" FORCE)'
+
+          if setting not in content:
+              content = content.replace(
+                  needle,
+                  setting + "\n" + needle,
+                  1
+              )
+
+          p.write_text(content)
+
+          print("PS4_KIT_NETFS desativado!")
+          print(p.read_text())
+          PY
+
+      # 13. Compilar aplicativo e gerar PKG
       - name: Build Gold Input PKG
         shell: bash
         env:
@@ -215,9 +233,9 @@ jobs:
             exit 1
           fi
 
-          echo "PKG gerado com sucesso."
+          echo "PKG gerado com sucesso!"
 
-      # 13. Disponibilizar arquivos compilados
+      # 14. Disponibilizar arquivos
       - name: Upload build artifacts
         uses: actions/upload-artifact@v4
         with:
