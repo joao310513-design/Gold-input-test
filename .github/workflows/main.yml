@@ -1,6 +1,6 @@
 name: Build Gold Input
 
-on:
+‘on’:
 push:
 branches:
 - main
@@ -42,7 +42,7 @@ steps:
       BUILD_FILE="$(find "$DEST" -type f -path '*/app/build.sh' -print -quit)"
       if [ -z "$BUILD_FILE" ]; then
         echo "ERRO: app/build.sh não encontrado."
-        find "$DEST" -maxdepth 4 -type f
+        find "$DEST" -maxdepth 5 -type f
         exit 1
       fi
       SRC="${BUILD_FILE%/app/build.sh}"
@@ -58,6 +58,7 @@ steps:
       ls -la "$GITHUB_WORKSPACE"
   # 3. Instalar dependências
   - name: Install dependencies
+    shell: bash
     run: |
       sudo apt-get update
       sudo apt-get install -y \
@@ -77,6 +78,7 @@ steps:
         pkg-config
   # 4. Instalar LLVM 21
   - name: Install LLVM 21
+    shell: bash
     run: |
       wget https://apt.llvm.org/llvm.sh
       chmod +x llvm.sh
