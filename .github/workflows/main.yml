@@ -25,23 +25,46 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      # 1b. Se o projeto veio como .zip na raiz do repositório (upload pelo iPhone), extrai por cima
+      # 1b. Encontrar e extrair o ZIP do projeto
       - name: Extract project zip
         shell: bash
         run: |
-          ZIP="$(ls -t GoldInput*.zip 2>/dev/null | head -n1 || true)"
-          if [ -n "$ZIP" ]; then
-            echo "Extraindo $ZIP"
-            rm -rf /tmp/gi && mkdir -p /tmp/gi
-            unzip -q "$ZIP" -d /tmp/gi
-            SRC=/tmp/gi
-            if [ "$(ls -A /tmp/gi | wc -l)" = "1" ] && [ -d "/tmp/gi/$(ls -A /tmp/gi)" ]; then
-              SRC="/tmp/gi/$(ls -A /tmp/gi)"
-            fi
-            cp -a "$SRC"/. "$GITHUB_WORKSPACE"/
+          ZIP="$(find . -maxdepth 1 -type f -iname '*.zip' | head -n1)"
+
+          if [ -z "$ZIP" ]; then
+            echo "ERRO: Nenhum ZIP encontrado na raiz do repositório."
+            exit 1
           fi
-          test -f app/build.sh || { echo "app/build.sh não encontrado: o zip está na raiz do repositório?"; exit 1; }
-          test -f payload/Makefile || { echo "payload/Makefile não encontrado."; exit 1; }
+
+          echo "Extraindo: $ZIP"
+
+          rm -rf /tmp/gi
+          mkdir -p /tmp/gi
+
+          unzip -q "$ZIP" -d /tmp/gi
+
+          SRC=/tmp/gi
+
+          if [ "$(find /tmp/gi -mindepth 1 -maxdepth 1 | wc -l)" = "1" ]; then
+            DIR="$(find /tmp/gi -mindepth 1 -maxdepth 1 -type d | head -n1)"
+            if [ -n "$DIR" ]; then
+              SRC="$DIR"
+            fi
+          fi
+
+          cp -a "$SRC"/. "$GITHUB_WORKSPACE"/
+
+          test -f app/build.sh || {
+            echo "ERRO: app/build.sh não encontrado."
+            exit 1
+          }
+
+          test -f payload/Makefile || {
+            echo "ERRO: payload/Makefile não encontrado."
+            exit 1
+          }
+
+          echo "Estrutura do Gold Input encontrada!"
           ls -la
 
       # 2. Instalar dependências
@@ -83,7 +106,7 @@ jobs:
         with:
           dotnet-version: '8.0.x'
 
-      # 5. Instalar OpenOrbis via PacBrew (o ps4-kit espera esta versão, que inclui cmake/ps4.cmake)
+      # 5. Instalar OpenOrbis via PacBrew
       - name: Install OpenOrbis Toolchain (PacBrew)
         shell: bash
         run: |
@@ -118,8 +141,6 @@ jobs:
             https://github.com/iHaiDeeZ/ps4-kit.git \
             "$HOME/ps4-kit"
 
-          # Os scripts e ferramentas do ps4-kit (inclusive toolchain/bin/ps4-cc,
-          # que não tem .sh) vêm sem permissão de execução
           chmod -R +x "$HOME/ps4-kit/toolchain" "$HOME/ps4-kit/scripts"
           find "$HOME/ps4-kit" -type f -name '*.sh' -exec chmod +x {} +
 
@@ -142,7 +163,6 @@ jobs:
         shell: bash
         run: |
           cd "$GITHUB_WORKSPACE"
-
           bash "$PS4_KIT/toolchain/build-libcxx.sh"
 
       # 8. Compilar runtime
@@ -150,7 +170,6 @@ jobs:
         shell: bash
         run: |
           cd "$GITHUB_WORKSPACE"
-
           bash "$PS4_KIT/toolchain/build-runtime.sh"
 
       # 9. Baixar e compilar PS4 Payload SDK
@@ -171,7 +190,6 @@ jobs:
         shell: bash
         run: |
           make -C payload clean
-
           make -C payload -j"$(nproc)"
 
           if [ ! -s payload/goldinput.bin ]; then
