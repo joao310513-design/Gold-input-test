@@ -1,14 +1,12 @@
 name: Build Gold Input
 
-‘on’:
+on:
 push:
 branches:
 - main
-
 pull_request:
 branches:
 - main
-
 workflow_dispatch:
 
 permissions:
@@ -20,10 +18,8 @@ name: Compile Gold Input PS4
 runs-on: ubuntu-24.04
 
 steps:
-  # 1. Baixar repositório
   - name: Checkout repository
     uses: actions/checkout@v4
-  # 2. Extrair ZIP
   - name: Extract project zip
     shell: bash
     run: |
@@ -56,7 +52,6 @@ steps:
       test -f "$GITHUB_WORKSPACE/payload/Makefile"
       echo "Projeto extraído e validado!"
       ls -la "$GITHUB_WORKSPACE"
-  # 3. Instalar dependências
   - name: Install dependencies
     shell: bash
     run: |
@@ -76,7 +71,6 @@ steps:
         tar \
         libxml2 \
         pkg-config
-  # 4. Instalar LLVM 21
   - name: Install LLVM 21
     shell: bash
     run: |
@@ -87,12 +81,10 @@ steps:
         clang-21 \
         lld-21 \
         llvm-21
-  # 5. Instalar .NET
   - name: Setup .NET
     uses: actions/setup-dotnet@v4
     with:
       dotnet-version: '8.0.x'
-  # 6. Instalar OpenOrbis
   - name: Install OpenOrbis Toolchain (PacBrew)
     shell: bash
     run: |
@@ -111,7 +103,6 @@ steps:
       test -f "$OPENORBIS/cmake/ps4.cmake"
       test -f "$OPENORBIS/include/stdio.h"
       echo "OpenOrbis instalado!"
-  # 7. Preparar PS4 Kit
   - name: Setup PS4 Kit
     shell: bash
     run: |
@@ -130,17 +121,14 @@ steps:
         "$HOME/ps4kit-build/host-tools/bin"
       echo "PSB=$HOME/ps4kit-build" >> "$GITHUB_ENV"
       echo "DOTNET_SYSTEM_GLOBALIZATION_INVARIANT=1" >> "$GITHUB_ENV"
-  # 8. Compilar libc++
   - name: Build PS4 libc++
     shell: bash
     run: |
       bash "$PS4_KIT/toolchain/build-libcxx.sh"
-  # 9. Compilar runtime
   - name: Build PS4 runtime
     shell: bash
     run: |
       bash "$PS4_KIT/toolchain/build-runtime.sh"
-  # 10. Compilar Payload SDK
   - name: Build Payload SDK
     shell: bash
     run: |
@@ -150,7 +138,6 @@ steps:
       echo "PS4SDK=$RUNNER_TEMP/ps4-payload-sdk" >> "$GITHUB_ENV"
       make -C "$RUNNER_TEMP/ps4-payload-sdk/libPS4" \
         -j"$(nproc)"
-  # 11. Compilar Gold Input BIN
   - name: Build Gold Input Payload
     shell: bash
     run: |
@@ -161,7 +148,6 @@ steps:
         exit 1
       fi
       echo "Payload compilado com sucesso!"
-  # 12. Configurar PS4 Kit sem SMB/NFS
   - name: Configure Gold Input dependencies
     shell: bash
     run: |
@@ -184,10 +170,8 @@ steps:
           )
       p.write_text(content)
       print("PS4_KIT_NETFS desativado!")
-      print(content)
       PY
       grep -n "PS4_KIT_NETFS" app/CMakeLists.txt
-  # 13. Compilar aplicativo e gerar PKG
   - name: Build Gold Input PKG
     shell: bash
     env:
@@ -216,7 +200,6 @@ steps:
         exit 1
       fi
       echo "PKG gerado com sucesso!"
-  # 14. Disponibilizar arquivos
   - name: Upload build artifacts
     uses: actions/upload-artifact@v4
     with:
