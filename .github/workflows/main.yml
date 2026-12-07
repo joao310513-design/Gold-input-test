@@ -1,70 +1,210 @@
-name: Build GoldInput
+
+name: Build Gold Input
 
 on:
-  workflow_dispatch:
   push:
+    branches:
+      - main
+
+  pull_request:
+    branches:
+      - main
+
+  workflow_dispatch:
+
+permissions:
+  contents: read
 
 jobs:
   build:
-    runs-on: windows-latest
+    name: Compile Gold Input PS4
+    runs-on: ubuntu-24.04
+
     steps:
-      - uses: actions/checkout@v4
+      # 1. Baixar o repositório
+      - name: Checkout repository
+        uses: actions/checkout@v4
 
-      - name: Locate sources (extract GoldInput*.zip if present)
-        shell: pwsh
+      # 1b. Se o projeto veio como .zip na raiz do repositório (upload pelo iPhone), extrai por cima
+      - name: Extract project zip
+        shell: bash
         run: |
-          $zip = Get-ChildItem -Path . -Recurse -File -Filter 'GoldInput*.zip' -ErrorAction SilentlyContinue |
-                 Where-Object { $_.FullName -notmatch '[\\/]tools[\\/]' } | Select-Object -First 1
-          if ($zip) {
-            Write-Host "Extracting $($zip.FullName)"
-            Expand-Archive -Path $zip.FullName -DestinationPath . -Force
-          } else {
-            Write-Host 'No GoldInput*.zip found; using files already in the repository.'
-          }
-          $build = Get-ChildItem -Path . -Recurse -File -Filter 'build.py' |
-                   Where-Object { Test-Path (Join-Path $_.DirectoryName 'build_installer.py') } | Select-Object -First 1
-          if (-not $build) {
-            Write-Host 'Repository contents:'
-            Get-ChildItem -Recurse -Depth 3 | Select-Object -ExpandProperty FullName
-            Write-Error 'build.py not found anywhere in the repository'
-            exit 1
-          }
-          $rel = (Resolve-Path -Relative $build.DirectoryName) -replace '\\','/' -replace '^\./',''
-          Write-Host "Source dir: $rel"
-          "SRC_DIR=$rel" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          ZIP="$(ls -t GoldInput*.zip 2>/dev/null | head -n1 || true)"
+          if [ -n "$ZIP" ]; then
+            echo "Extraindo $ZIP"
+            rm -rf /tmp/gi && mkdir -p /tmp/gi
+            unzip -q "$ZIP" -d /tmp/gi
+            SRC=/tmp/gi
+            if [ "$(ls -A /tmp/gi | wc -l)" = "1" ] && [ -d "/tmp/gi/$(ls -A /tmp/gi)" ]; then
+              SRC="/tmp/gi/$(ls -A /tmp/gi)"
+            fi
+            cp -a "$SRC"/. "$GITHUB_WORKSPACE"/
+          fi
+          test -f app/build.sh || { echo "app/build.sh não encontrado: o zip está na raiz do repositório?"; exit 1; }
+          test -f payload/Makefile || { echo "payload/Makefile não encontrado."; exit 1; }
+          ls -la
 
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.12'
+      # 2. Instalar dependências
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
 
-      - uses: actions/setup-dotnet@v4
+          sudo apt-get install -y \
+            build-essential \
+            binutils \
+            gcc \
+            make \
+            cmake \
+            ninja-build \
+            curl \
+            git \
+            wget \
+            python3 \
+            unzip \
+            tar \
+            libxml2 \
+            pkg-config
+
+      # 3. Instalar LLVM 21
+      - name: Install LLVM 21
+        run: |
+          wget https://apt.llvm.org/llvm.sh
+          chmod +x llvm.sh
+          sudo ./llvm.sh 21
+
+          sudo apt-get install -y \
+            clang-21 \
+            lld-21 \
+            llvm-21
+
+      # 4. Instalar .NET
+      - name: Setup .NET
+        uses: actions/setup-dotnet@v4
         with:
           dotnet-version: '8.0.x'
 
-      - name: Download toolchains
-        shell: pwsh
+      # 5. Instalar OpenOrbis via PacBrew (o ps4-kit espera esta versão, que inclui cmake/ps4.cmake)
+      - name: Install OpenOrbis Toolchain (PacBrew)
+        shell: bash
         run: |
-          New-Item -ItemType Directory -Force tools | Out-Null
-          Invoke-WebRequest -Uri 'https://github.com/OpenOrbis/OpenOrbis-PS4-Toolchain/releases/download/v0.5.4/toolchain-llvm-18.tar.gz' -OutFile tools/oo.tgz
-          Invoke-WebRequest -Uri 'https://github.com/mstorsjo/llvm-mingw/releases/download/20240619/llvm-mingw-20240619-ucrt-x86_64.zip' -OutFile tools/llvm.zip
-          & "$env:SystemRoot\System32\tar.exe" -xzf tools/oo.tgz -C tools
-          if ($LASTEXITCODE -ne 0) { exit 1 }
-          Expand-Archive -Path tools/llvm.zip -DestinationPath tools -Force
+          sudo apt-get install -y \
+            pacman-package-manager \
+            makepkg \
+            libarchive-tools \
+            autoconf \
+            libtool
 
-      - name: Build plugin and installer
-        shell: pwsh
+          printf '\n[pacbrew]\nSigLevel = Optional TrustAll\nServer = http://pacbrew.mydedibox.fr/packages/\n' \
+            | sudo tee -a /etc/pacman.conf
+
+          sudo pacman -Sy --noconfirm
+          sudo pacman -S --noconfirm ps4-openorbis
+
+          OPENORBIS=/opt/pacbrew/ps4/openorbis
+
+          echo "OPENORBIS=$OPENORBIS" >> "$GITHUB_ENV"
+
+          echo "OpenOrbis instalado em: $OPENORBIS"
+          ls -la "$OPENORBIS"
+
+          test -f "$OPENORBIS/cmake/ps4.cmake"
+          test -f "$OPENORBIS/include/stdio.h"
+
+      # 6. Preparar ambiente ps4-kit
+      - name: Setup PS4 Kit
+        shell: bash
         run: |
-          Set-Location $env:SRC_DIR
-          $sdk = "$env:GITHUB_WORKSPACE\tools\OpenOrbis\PS4Toolchain"
-          $llvm = "$env:GITHUB_WORKSPACE\tools\llvm-mingw-20240619-ucrt-x86_64\bin"
-          python build.py --sdk $sdk --llvm $llvm
-          if ($LASTEXITCODE -ne 0) { exit 1 }
-          python build_installer.py --sdk $sdk --llvm $llvm
-          if ($LASTEXITCODE -ne 0) { exit 1 }
+          git clone --depth 1 \
+            https://github.com/iHaiDeeZ/ps4-kit.git \
+            "$HOME/ps4-kit"
 
-      - uses: actions/upload-artifact@v4
+          # Os scripts e ferramentas do ps4-kit (inclusive toolchain/bin/ps4-cc,
+          # que não tem .sh) vêm sem permissão de execução
+          chmod -R +x "$HOME/ps4-kit/toolchain" "$HOME/ps4-kit/scripts"
+          find "$HOME/ps4-kit" -type f -name '*.sh' -exec chmod +x {} +
+
+          echo "PS4_KIT=$HOME/ps4-kit" >> "$GITHUB_ENV"
+
+          mkdir -p \
+            "$HOME/ps4kit-build/src" \
+            "$HOME/ps4kit-build/build" \
+            "$HOME/ps4kit-build/out" \
+            "$HOME/ps4kit-build/logs" \
+            "$HOME/ps4kit-build/oelf" \
+            "$HOME/ps4kit-build/host-tools/bin"
+
+          echo "PSB=$HOME/ps4kit-build" >> "$GITHUB_ENV"
+
+          echo "DOTNET_SYSTEM_GLOBALIZATION_INVARIANT=1" >> "$GITHUB_ENV"
+
+      # 7. Compilar libc++ do PS4
+      - name: Build PS4 libc++
+        shell: bash
+        run: |
+          cd "$GITHUB_WORKSPACE"
+
+          bash "$PS4_KIT/toolchain/build-libcxx.sh"
+
+      # 8. Compilar runtime
+      - name: Build PS4 runtime
+        shell: bash
+        run: |
+          cd "$GITHUB_WORKSPACE"
+
+          bash "$PS4_KIT/toolchain/build-runtime.sh"
+
+      # 9. Baixar e compilar PS4 Payload SDK
+      - name: Build Payload SDK
+        shell: bash
+        run: |
+          git clone --depth 1 \
+            https://github.com/Scene-Collective/ps4-payload-sdk.git \
+            "$RUNNER_TEMP/ps4-payload-sdk"
+
+          echo "PS4SDK=$RUNNER_TEMP/ps4-payload-sdk" >> "$GITHUB_ENV"
+
+          make -C "$RUNNER_TEMP/ps4-payload-sdk/libPS4" \
+            -j"$(nproc)"
+
+      # 10. Compilar Gold Input BIN
+      - name: Build Gold Input Payload
+        shell: bash
+        run: |
+          make -C payload clean
+
+          make -C payload -j"$(nproc)"
+
+          if [ ! -s payload/goldinput.bin ]; then
+            echo "Erro: goldinput.bin não foi gerado."
+            exit 1
+          fi
+
+          echo "Payload compilado com sucesso."
+
+      # 11. Compilar aplicativo e gerar PKG
+      - name: Build Gold Input PKG
+        shell: bash
+        env:
+          GI_APP_VERSION: '00.10'
+        run: |
+          bash app/build.sh
+
+          if ! ls out/GoldInput-v*.pkg >/dev/null 2>&1; then
+            echo "Erro: PKG não foi gerado."
+            exit 1
+          fi
+
+          echo "PKG gerado com sucesso."
+
+      # 12. Disponibilizar arquivos compilados
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
         with:
-          name: GoldInput
+          name: GoldInput-PS4-Build
           path: |
-            ${{ env.SRC_DIR }}/build/*.pkg
-            ${{ env.SRC_DIR }}/build/goldinput_loader.prx
+            out/*.pkg
+            payload/goldinput.bin
+            payload/goldinput.map
+          if-no-files-found: error
+          compression-level: 6
+          retention-days: 30
