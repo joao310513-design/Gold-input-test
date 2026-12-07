@@ -25,14 +25,14 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      # 1b. Encontrar e extrair o ZIP do projeto
+      # 2. Encontrar e extrair o ZIP
       - name: Extract project zip
         shell: bash
         run: |
           ZIP="$(find . -maxdepth 1 -type f -iname '*.zip' | head -n1)"
 
           if [ -z "$ZIP" ]; then
-            echo "ERRO: Nenhum ZIP encontrado na raiz do repositório."
+            echo "ERRO: Nenhum ZIP encontrado na raiz."
             exit 1
           fi
 
@@ -47,6 +47,7 @@ jobs:
 
           if [ "$(find /tmp/gi -mindepth 1 -maxdepth 1 | wc -l)" = "1" ]; then
             DIR="$(find /tmp/gi -mindepth 1 -maxdepth 1 -type d | head -n1)"
+
             if [ -n "$DIR" ]; then
               SRC="$DIR"
             fi
@@ -64,10 +65,10 @@ jobs:
             exit 1
           }
 
-          echo "Estrutura do Gold Input encontrada!"
+          echo "Projeto encontrado com sucesso!"
           ls -la
 
-      # 2. Instalar dependências
+      # 3. Instalar dependências
       - name: Install dependencies
         run: |
           sudo apt-get update
@@ -88,7 +89,7 @@ jobs:
             libxml2 \
             pkg-config
 
-      # 3. Instalar LLVM 21
+      # 4. Instalar LLVM 21
       - name: Install LLVM 21
         run: |
           wget https://apt.llvm.org/llvm.sh
@@ -100,13 +101,13 @@ jobs:
             lld-21 \
             llvm-21
 
-      # 4. Instalar .NET
+      # 5. Instalar .NET
       - name: Setup .NET
         uses: actions/setup-dotnet@v4
         with:
           dotnet-version: '8.0.x'
 
-      # 5. Instalar OpenOrbis via PacBrew
+      # 6. Instalar OpenOrbis via PacBrew
       - name: Install OpenOrbis Toolchain (PacBrew)
         shell: bash
         run: |
@@ -117,7 +118,7 @@ jobs:
             autoconf \
             libtool
 
-          printf '\n[pacbrew]\nSigLevel = Optional TrustAll\nServer = http://pacbrew.mydedibox.fr/packages/\n' \
+          printf '\n[pacbrew]\nSigLevel = Optional TrustAll\nServer = https://pacman.mydedibox.fr/pacbrew/packages/\n' \
             | sudo tee -a /etc/pacman.conf
 
           sudo pacman -Sy --noconfirm
@@ -133,7 +134,7 @@ jobs:
           test -f "$OPENORBIS/cmake/ps4.cmake"
           test -f "$OPENORBIS/include/stdio.h"
 
-      # 6. Preparar ambiente ps4-kit
+      # 7. Preparar PS4 Kit
       - name: Setup PS4 Kit
         shell: bash
         run: |
@@ -142,6 +143,7 @@ jobs:
             "$HOME/ps4-kit"
 
           chmod -R +x "$HOME/ps4-kit/toolchain" "$HOME/ps4-kit/scripts"
+
           find "$HOME/ps4-kit" -type f -name '*.sh' -exec chmod +x {} +
 
           echo "PS4_KIT=$HOME/ps4-kit" >> "$GITHUB_ENV"
@@ -158,21 +160,21 @@ jobs:
 
           echo "DOTNET_SYSTEM_GLOBALIZATION_INVARIANT=1" >> "$GITHUB_ENV"
 
-      # 7. Compilar libc++ do PS4
+      # 8. Compilar libc++
       - name: Build PS4 libc++
         shell: bash
         run: |
           cd "$GITHUB_WORKSPACE"
           bash "$PS4_KIT/toolchain/build-libcxx.sh"
 
-      # 8. Compilar runtime
+      # 9. Compilar runtime
       - name: Build PS4 runtime
         shell: bash
         run: |
           cd "$GITHUB_WORKSPACE"
           bash "$PS4_KIT/toolchain/build-runtime.sh"
 
-      # 9. Baixar e compilar PS4 Payload SDK
+      # 10. Baixar e compilar Payload SDK
       - name: Build Payload SDK
         shell: bash
         run: |
@@ -185,21 +187,22 @@ jobs:
           make -C "$RUNNER_TEMP/ps4-payload-sdk/libPS4" \
             -j"$(nproc)"
 
-      # 10. Compilar Gold Input BIN
+      # 11. Compilar Gold Input Payload
       - name: Build Gold Input Payload
         shell: bash
         run: |
           make -C payload clean
+
           make -C payload -j"$(nproc)"
 
           if [ ! -s payload/goldinput.bin ]; then
-            echo "Erro: goldinput.bin não foi gerado."
+            echo "ERRO: goldinput.bin não foi gerado."
             exit 1
           fi
 
           echo "Payload compilado com sucesso."
 
-      # 11. Compilar aplicativo e gerar PKG
+      # 12. Compilar aplicativo e gerar PKG
       - name: Build Gold Input PKG
         shell: bash
         env:
@@ -208,13 +211,13 @@ jobs:
           bash app/build.sh
 
           if ! ls out/GoldInput-v*.pkg >/dev/null 2>&1; then
-            echo "Erro: PKG não foi gerado."
+            echo "ERRO: PKG não foi gerado."
             exit 1
           fi
 
           echo "PKG gerado com sucesso."
 
-      # 12. Disponibilizar arquivos compilados
+      # 13. Disponibilizar arquivos compilados
       - name: Upload build artifacts
         uses: actions/upload-artifact@v4
         with:
