@@ -190,8 +190,8 @@ jobs:
 
           echo "Payload compilado com sucesso!"
 
-      # 12. Desativar SMB/NFS desnecessário
-      - name: Disable unused PS4 Kit NETFS
+      # 12. Configurar PS4 Kit sem SMB/NFS
+      - name: Configure Gold Input dependencies
         shell: bash
         run: |
           python3 - <<'PY'
@@ -203,9 +203,12 @@ jobs:
           needle = "include($ENV{PS4_KIT}/ps4-kit.cmake)"
 
           if needle not in content:
-              raise SystemExit("ERRO: include do ps4-kit não encontrado.")
+              raise SystemExit("ERRO: include do PS4 Kit não encontrado.")
 
-          setting = 'set(PS4_KIT_NETFS OFF CACHE BOOL "Disable unused SMB/NFS filesystem" FORCE)'
+          setting = (
+              'set(PS4_KIT_NETFS OFF CACHE BOOL '
+              '"Disable unused SMB/NFS filesystem" FORCE)'
+          )
 
           if setting not in content:
               content = content.replace(
@@ -217,8 +220,10 @@ jobs:
           p.write_text(content)
 
           print("PS4_KIT_NETFS desativado!")
-          print(p.read_text())
+          print(content)
           PY
+
+          grep -n "PS4_KIT_NETFS" app/CMakeLists.txt
 
       # 13. Compilar aplicativo e gerar PKG
       - name: Build Gold Input PKG
@@ -226,7 +231,31 @@ jobs:
         env:
           GI_APP_VERSION: '00.10'
         run: |
-          bash app/build.sh
+          # Limpar configuração anterior
+          rm -rf "$PSB/build/gi-app"
+
+          if ! bash app/build.sh; then
+            echo ""
+            echo "========================================"
+            echo "ERRO NA COMPILACAO DO GOLD INPUT"
+            echo "========================================"
+
+            echo ""
+            echo "===== CONFIGURE LOG ====="
+
+            if [ -f "$PSB/logs/gi-app-configure.log" ]; then
+              tail -100 "$PSB/logs/gi-app-configure.log"
+            fi
+
+            echo ""
+            echo "===== NINJA BUILD LOG ====="
+
+            if [ -f "$PSB/logs/gi-app-build.log" ]; then
+              tail -200 "$PSB/logs/gi-app-build.log"
+            fi
+
+            exit 1
+          fi
 
           if ! ls out/GoldInput-v*.pkg >/dev/null 2>&1; then
             echo "ERRO: PKG não foi gerado."
