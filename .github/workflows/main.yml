@@ -129,10 +129,39 @@ jobs:
           path: ~/ps4kit-build
           key: ps4kit-build-${{ steps.kit.outputs.sha }}
 
-      - name: Set up ps4-kit (toolchain and sysroot; no Mesa, the app draws on the CPU)
+      - name: Download the prebuilt sysroot (libc++ 21 for OpenOrbis, from the SMW PS4 SDK release)
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -e
-          bash "$HOME/ps4-kit-src/scripts/seed-build-tree.sh"
+          sudo apt-get install -y zstd xz-utils
+          mkdir -p /tmp/sdk /tmp/sdkx
+          gh release download sdk-1 --repo iHaiDeeZ/SMW --dir /tmp/sdk
+          ls -la /tmp/sdk
+          sha256sum /tmp/sdk/* || true
+          # each asset is an archive, or one piece of a split archive: extract the first kind, join the second
+          PARTS=()
+          for p in $(ls -1 /tmp/sdk/* | sort); do
+            case "$p" in *.txt|*.md|*.sha256) continue;; esac
+            if tar -tf "$p" >/dev/null 2>&1; then tar -xf "$p" -C /tmp/sdkx
+            elif unzip -tq "$p" >/dev/null 2>&1; then unzip -q "$p" -d /tmp/sdkx
+            else PARTS+=("$p"); fi
+          done
+          if [ ${#PARTS[@]} -gt 0 ]; then
+            cat "${PARTS[@]}" > /tmp/sdk-joined
+            tar -xf /tmp/sdk-joined -C /tmp/sdkx
+            rm -f /tmp/sdk-joined
+          fi
+          S="$(find /tmp/sdkx -maxdepth 4 -type d -name sysroot | head -n1)"
+          [ -n "$S" ] || { echo "::error::no sysroot/ folder in the SDK release"; ls -R /tmp/sdkx | head -60; exit 1; }
+          echo "SEED_SYSROOT=$S" >> "$GITHUB_ENV"
+          echo "Sysroot: $S"
+          du -sh "$S"
+
+      - name: Set up ps4-kit (toolchain and sysroot; no Mesa, the app draws on the CPU)
+        run: |
+          set -e -o pipefail
+          bash "$HOME/ps4-kit-src/scripts/seed-build-tree.sh" 2>&1 | tee "$HOME/seed.log"
           # the app's build.sh looks for the kit in ~/ps4-kit
           [ -e "$HOME/ps4-kit" ] || ln -s "$HOME/ps4-kit-src" "$HOME/ps4-kit"
           ls "$HOME/ps4-kit"
@@ -160,4 +189,5 @@ jobs:
           name: build-logs
           path: |
             ~/ps4kit-build/logs/*.log
+            ~/seed.log
           if-no-files-found: ignore
