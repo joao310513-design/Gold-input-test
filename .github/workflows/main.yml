@@ -103,12 +103,17 @@ jobs:
 
       - name: Build kbm.bin (the converter, PS4 Payload SDK)
         run: |
+          set -e
           git clone --depth 1 https://github.com/Scene-Collective/ps4-payload-sdk "$HOME/ps4-payload-sdk"
-          cd "$HOME/ps4-payload-sdk"
-          chmod +x install.sh
-          sudo ./install.sh
+          # use the clone itself as PS4SDK (its libPS4/include has ps4.h); find it instead of guessing
+          H="$(find "$HOME/ps4-payload-sdk" -name ps4.h -path '*/include/*' | head -n1)"
+          [ -n "$H" ] || { echo "::error::ps4.h not found in the payload SDK"; ls -R "$HOME/ps4-payload-sdk" | head -60; exit 1; }
+          LIBPS4="$(dirname "$(dirname "$H")")"
+          export PS4SDK="$(dirname "$LIBPS4")"
+          echo "PS4SDK=$PS4SDK  LIBPS4=$LIBPS4"
+          make -C "$LIBPS4"
+          ls -la "$LIBPS4"/libPS4.a "$LIBPS4"/crt0.s "$LIBPS4"/linker.x
           cd "$ROOT/kbm"
-          export PS4SDK=/opt/ps4sdk
           make
           ls -la kbm.bin
 
