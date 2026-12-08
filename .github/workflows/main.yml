@@ -1,0 +1,132 @@
+name: Build Gold Input
+
+# Builds kbm.bin (the converter, PS4 Payload SDK) and the app package (ps4-kit),
+# and leaves GoldInput-vXX.YY.pkg as a downloadable artifact of the run.
+#
+# Repo layout it accepts, either:
+#   1) the project folders at the repo root (app/, kbm/, common/ ...), or
+#   2) a .zip of the project in the repo root (for example GoldInput-App.zip): it is extracted for you.
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version shown in the app and in the package name"
+        default: "00.10"
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    env:
+      KBM_APP_VERSION: ${{ inputs.version || '00.10' }}
+      PS4_KIT_REPO: https://github.com/iHaiDeeZ/ps4-kit
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Locate the project (folders or a zip in the repo root)
+        run: |
+          set -e
+          if [ -f app/build.sh ] && [ -d kbm ]; then
+            ROOT="$PWD"
+          else
+            Z="$(ls -1 *.zip 2>/dev/null | head -n1 || true)"
+            [ -n "$Z" ] || { echo "::error::No app/ folder and no .zip in the repo root"; exit 1; }
+            mkdir -p _src && unzip -q -o "$Z" -d _src
+            B="$(find _src -type f -path '*/app/build.sh' | head -n1)"
+            [ -n "$B" ] || { echo "::error::app/build.sh not found inside $Z"; exit 1; }
+            ROOT="$(cd "$(dirname "$B")/.." && pwd)"
+          fi
+          echo "ROOT=$ROOT" >> "$GITHUB_ENV"
+          echo "Project root: $ROOT"
+          ls "$ROOT"
+
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/share/swift || true
+          df -h /
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "8.0.x"
+
+      - name: Install build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential cmake ninja-build git curl wget unzip zip python3 \
+            pacman-package-manager makepkg libarchive-tools autoconf libtool lsb-release software-properties-common gnupg
+          # clang 21 (the ps4-kit toolchain is clang 21 + libc++ 21)
+          wget -q https://apt.llvm.org/llvm.sh -O /tmp/llvm.sh
+          chmod +x /tmp/llvm.sh
+          sudo /tmp/llvm.sh 21
+          sudo apt-get install -y libc++-21-dev libc++abi-21-dev lld-21 || true
+          echo "/usr/lib/llvm-21/bin" >> "$GITHUB_PATH"
+
+      - name: Install the PacBrew OpenOrbis toolchain
+        run: |
+          printf '\n[pacbrew]\nSigLevel = Optional TrustAll\nServer = http://pacbrew.mydedibox.fr/packages/\n' | sudo tee -a /etc/pacman.conf
+          sudo pacman -Sy --noconfirm
+          sudo pacman -S --noconfirm ps4-openorbis ps4-openorbis-portlibs
+          sudo chmod guo+x /opt/pacbrew/ps4/openorbis/ps4vars.sh
+          ls /opt/pacbrew/ps4/openorbis | head
+
+      - name: Build kbm.bin (the converter, PS4 Payload SDK)
+        run: |
+          git clone --depth 1 https://github.com/Scene-Collective/ps4-payload-sdk "$HOME/ps4-payload-sdk"
+          cd "$HOME/ps4-payload-sdk"
+          chmod +x install.sh
+          sudo ./install.sh
+          cd "$ROOT/kbm"
+          export PS4SDK=/opt/ps4sdk
+          make
+          ls -la kbm.bin
+
+      - name: Get ps4-kit
+        id: kit
+        run: |
+          git clone --depth 1 "$PS4_KIT_REPO" "$HOME/ps4-kit-src"
+          echo "sha=$(git -C "$HOME/ps4-kit-src" rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+      - name: Cache the ps4-kit build tree (sysroot)
+        uses: actions/cache@v4
+        with:
+          path: ~/ps4kit-build
+          key: ps4kit-build-${{ steps.kit.outputs.sha }}
+
+      - name: Set up ps4-kit (toolchain and sysroot; no Mesa, the app draws on the CPU)
+        run: |
+          set -e
+          bash "$HOME/ps4-kit-src/scripts/seed-build-tree.sh"
+          # the app's build.sh looks for the kit in ~/ps4-kit
+          [ -e "$HOME/ps4-kit" ] || ln -s "$HOME/ps4-kit-src" "$HOME/ps4-kit"
+          ls "$HOME/ps4-kit"
+
+      - name: Build the app package
+        run: |
+          set -e
+          cd "$ROOT"
+          bash app/build.sh
+          ls -la out
+
+      - name: Upload the package
+        uses: actions/upload-artifact@v4
+        with:
+          name: GoldInput-pkg
+          path: |
+            ${{ env.ROOT }}/out/GoldInput-v*.pkg
+            ${{ env.ROOT }}/kbm/kbm.bin
+          if-no-files-found: error
+
+      - name: Upload build logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-logs
+          path: |
+            ~/ps4kit-build/logs/*.log
+          if-no-files-found: ignore
