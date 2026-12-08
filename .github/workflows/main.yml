@@ -99,6 +99,28 @@ jobs:
             echo "OO_PS4_TOOLCHAIN=$TC" >> "$GITHUB_ENV"
             echo "OPENORBIS=$TC" >> "$GITHUB_ENV"
             echo "Toolchain: official OpenOrbis at $TC"
+            # the ps4-kit toolchain file includes $OO_PS4_TOOLCHAIN/cmake/ps4.cmake, which only PacBrew's package ships:
+            # take it (and its vars) from PacBrew's GitHub repository
+            if [ ! -f "$TC/cmake/ps4.cmake" ]; then
+              git clone --depth 1 https://github.com/PacBrew/ps4-openorbis /tmp/pb-oo
+              P="$(find /tmp/pb-oo -type f -name ps4.cmake | head -n1)"
+              if [ -z "$P" ]; then
+                echo "::error::ps4.cmake not found in PacBrew/ps4-openorbis"
+                find /tmp/pb-oo -type f -not -path '*/.git/*' | head -80
+                exit 1
+              fi
+              echo "Using $P"
+              sudo mkdir -p "$TC/cmake"
+              sudo cp "$P" "$TC/cmake/ps4.cmake"
+              V="$(find /tmp/pb-oo -type f -name ps4vars.sh | head -n1)"
+              [ -z "$V" ] || sudo cp "$V" "$TC/ps4vars.sh"
+              # other files in the same folder as ps4.cmake (modules it may include)
+              for f in "$(dirname "$P")"/*; do
+                [ "$f" = "$P" ] || [ -e "$TC/cmake/$(basename "$f")" ] || sudo cp -r "$f" "$TC/cmake/" || true
+              done
+            fi
+            ls "$TC" "$TC/cmake"
+            head -40 "$TC/cmake/ps4.cmake"
           fi
 
       - name: Build kbm.bin (the converter, PS4 Payload SDK)
