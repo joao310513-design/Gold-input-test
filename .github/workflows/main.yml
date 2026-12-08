@@ -64,7 +64,7 @@ jobs:
           wget -q https://apt.llvm.org/llvm.sh -O /tmp/llvm.sh
           chmod +x /tmp/llvm.sh
           sudo /tmp/llvm.sh 21
-          sudo apt-get install -y libc++-21-dev libc++abi-21-dev lld-21 || true
+          sudo apt-get install -y libc++-21-dev libc++abi-21-dev lld-21 libclang-rt-21-dev || true
           echo "/usr/lib/llvm-21/bin" >> "$GITHUB_PATH"
 
       - name: Install the OpenOrbis toolchain (PacBrew, or the official release if PacBrew is down)
@@ -121,6 +121,25 @@ jobs:
             fi
             ls "$TC" "$TC/cmake"
             head -40 "$TC/cmake/ps4.cmake"
+            # PacBrew's layout has the tools directly in $TC/bin (ps4.cmake calls $TC/bin/ld.lld); the official one keeps them in bin/linux
+            sudo mkdir -p "$TC/bin" "$TC/lib"
+            for f in "$TC"/bin/linux/*; do
+              [ -e "$TC/bin/$(basename "$f")" ] || sudo ln -s "$f" "$TC/bin/$(basename "$f")"
+            done
+            LLD="$(ls /usr/lib/llvm-21/bin/ld.lld 2>/dev/null || command -v ld.lld-21 || command -v ld.lld || true)"
+            [ -n "$LLD" ] || { echo "::error::ld.lld not found (lld-21 not installed)"; exit 1; }
+            sudo ln -sfn "$LLD" "$TC/bin/ld.lld"
+            # compiler-rt builtins the link line asks for (-lclang_rt.builtins-x86_64)
+            if [ ! -e "$TC/lib/libclang_rt.builtins-x86_64.a" ]; then
+              RB="$(find /usr/lib/llvm-21 -name 'libclang_rt.builtins-x86_64.a' | head -n1)"
+              [ -z "$RB" ] || sudo cp "$RB" "$TC/lib/libclang_rt.builtins-x86_64.a"
+            fi
+            # check everything the link line uses now, so any gap shows up in this log
+            for f in link.x lib/crt1.o lib/crti.o lib/crtn.o lib/libc.a lib/libclang_rt.builtins-x86_64.a bin/ld.lld; do
+              [ -e "$TC/$f" ] && echo "ok       $f" || echo "::warning::MISSING  $f"
+            done
+            ls "$TC/lib" | head -100
+            ls "$TC/bin" | head -50
           fi
 
       - name: Build kbm.bin (the converter, PS4 Payload SDK)
