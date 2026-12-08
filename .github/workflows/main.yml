@@ -67,13 +67,39 @@ jobs:
           sudo apt-get install -y libc++-21-dev libc++abi-21-dev lld-21 || true
           echo "/usr/lib/llvm-21/bin" >> "$GITHUB_PATH"
 
-      - name: Install the PacBrew OpenOrbis toolchain
+      - name: Install the OpenOrbis toolchain (PacBrew, or the official release if PacBrew is down)
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
+          set +e
           printf '\n[pacbrew]\nSigLevel = Optional TrustAll\nServer = http://pacbrew.mydedibox.fr/packages/\n' | sudo tee -a /etc/pacman.conf
-          sudo pacman -Sy --noconfirm
-          sudo pacman -S --noconfirm ps4-openorbis ps4-openorbis-portlibs
-          sudo chmod guo+x /opt/pacbrew/ps4/openorbis/ps4vars.sh
-          ls /opt/pacbrew/ps4/openorbis | head
+          OK=0
+          if timeout 90 sudo pacman -Sy --noconfirm && timeout 900 sudo pacman -S --noconfirm ps4-openorbis ps4-openorbis-portlibs; then
+            OK=1
+            sudo chmod guo+x /opt/pacbrew/ps4/openorbis/ps4vars.sh
+            echo "OO_PS4_TOOLCHAIN=/opt/pacbrew/ps4/openorbis" >> "$GITHUB_ENV"
+            echo "Toolchain: PacBrew"
+          fi
+          if [ "$OK" != 1 ]; then
+            echo "::warning::PacBrew server not reachable, using the official OpenOrbis release instead"
+            set -e
+            mkdir -p /tmp/oo && cd /tmp/oo
+            gh release download --repo OpenOrbis/OpenOrbis-PS4-Toolchain --pattern '*.tar.gz' --dir /tmp/oo
+            ls -la /tmp/oo
+            sudo mkdir -p /opt/openorbis
+            sudo tar -xzf /tmp/oo/*.tar.gz -C /opt/openorbis
+            LIN="$(find /opt/openorbis -type d -path '*/bin/linux' | head -n1)"
+            [ -n "$LIN" ] || { echo "::error::bin/linux not found in the OpenOrbis tarball"; ls -R /opt/openorbis | head -50; exit 1; }
+            TC="$(dirname "$(dirname "$LIN")")"
+            sudo chmod -R a+rx "$LIN"
+            # same path PacBrew uses, so scripts that look there still find it
+            sudo mkdir -p /opt/pacbrew/ps4
+            sudo ln -sfn "$TC" /opt/pacbrew/ps4/openorbis
+            printf 'export OPENORBIS=%s\nexport OO_PS4_TOOLCHAIN=%s\nexport PATH="$OO_PS4_TOOLCHAIN/bin/linux:$PATH"\n' "$TC" "$TC" | sudo tee "$TC/ps4vars.sh" >/dev/null
+            echo "OO_PS4_TOOLCHAIN=$TC" >> "$GITHUB_ENV"
+            echo "OPENORBIS=$TC" >> "$GITHUB_ENV"
+            echo "Toolchain: official OpenOrbis at $TC"
+          fi
 
       - name: Build kbm.bin (the converter, PS4 Payload SDK)
         run: |
