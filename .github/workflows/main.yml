@@ -232,38 +232,72 @@ jobs:
           grep -q jit_stubs.c app/CMakeLists.txt || sed -i 's#src/gfx.cpp)#src/gfx.cpp src/jit_stubs.c)#' app/CMakeLists.txt
           grep -n add_executable app/CMakeLists.txt
 
-      - name: Make the package step retry with other arguments (older zips don't have this)
+      - name: Packaging fallback for app/build.sh (older zips don't have it)
         run: |
           set -e
           cd "$ROOT"
-          if ! grep -q try_pkg app/build.sh; then
+          if ! grep -q manual_pkg app/build.sh; then
             cat > /tmp/pkgblock.txt <<'PEOF'
-          # make-pkg.sh is picky about its arguments; try the title with a space first, then without, then a 01.xx version
-          try_pkg() {
-              local out
-              out="$(NO_RIGHT_SPRX=1 bash "$PS4_KIT/scripts/make-pkg.sh" "$STAGE" GLDI00001 "$1" "$2" GOLDINPUT0 "$PSB/out" 2>&1)" || {
-                  echo "make-pkg.sh failed (title '$1', version '$2'):" >&2
-                  echo "$out" | tail -15 >&2
-                  return 1
-              }
-              PKG="$(echo "$out" | tail -1)"
-              VERSION="$2"
+          # Packaging: use ps4-kit's make-pkg.sh; if the toolchain's create-gp4 is the older OpenOrbis one (no -path),
+          # fall back to the plain OpenOrbis flow (PkgTool.Core sfo_* + create-gp4 --files + pkg_build).
+          manual_pkg() {
+              local TC_ROOT="${OO_PS4_TOOLCHAIN:-${OPENORBIS:-/opt/pacbrew/ps4/openorbis}}"
+              local TCB="$TC_ROOT/bin/linux"
+              local CID="IV0000-GLDI00001_00-GOLDINPUT0000000"
+              local PT="$TCB/PkgTool.Core"
+              [ -f "$PT" ] || PT="$(find "$TC_ROOT" -name PkgTool.Core -type f 2>/dev/null | head -n1)"
+              [ -n "$PT" ] || { echo "PkgTool.Core not found in $TC_ROOT" >&2; return 1; }
+              export DOTNET_SYSTEM_GLOBALIZATION_INVARIANT=1 DOTNET_ROLL_FORWARD=Major
+              mkdir -p "$PSB/out"
+              rm -f "$PSB/out/$CID.pkg"
+              (
+                  set -e
+                  cd "$STAGE"
+                  rm -f pkg.gp4 sce_sys/param.sfo
+                  "$PT" sfo_new sce_sys/param.sfo
+                  sfo() { "$PT" sfo_setentry sce_sys/param.sfo "$@"; }
+                  sfo APP_TYPE --type Integer --maxsize 4 --value 1
+                  sfo APP_VER --type Utf8 --maxsize 8 --value "$VERSION"
+                  sfo ATTRIBUTE --type Integer --maxsize 4 --value 0
+                  sfo CATEGORY --type Utf8 --maxsize 4 --value "gd"
+                  sfo CONTENT_ID --type Utf8 --maxsize 48 --value "$CID"
+                  sfo DOWNLOAD_DATA_SIZE --type Integer --maxsize 4 --value 0
+                  sfo SYSTEM_VER --type Integer --maxsize 4 --value 0
+                  sfo TITLE --type Utf8 --maxsize 128 --value "Gold Input"
+                  sfo TITLE_ID --type Utf8 --maxsize 12 --value "GLDI00001"
+                  sfo VERSION --type Utf8 --maxsize 8 --value "$VERSION"
+                  FILES="$(find . -type f ! -name pkg.gp4 | sed 's|^\./||' | sort | tr '\n' ' ')"
+                  "$TCB/create-gp4" -out pkg.gp4 --content-id="$CID" --files "$FILES"
+                  "$PT" pkg_build pkg.gp4 "$PSB/out"
+              ) >&2 || return 1
+              PKG="$PSB/out/$CID.pkg"
+              [ -f "$PKG" ] || { echo "pkg_build did not produce $PKG" >&2; ls -la "$PSB/out" >&2; return 1; }
           }
-          if ! try_pkg "Gold Input" "$VERSION"; then
-              grep -n -B8 -A2 "must look like" "$PS4_KIT/scripts/make-pkg.sh" >&2 || true
-              try_pkg "GoldInput" "$VERSION" || try_pkg "GoldInput" "01.00" || exit 1
+          PKG=""
+          if ! PKG="$(NO_RIGHT_SPRX=1 bash "$PS4_KIT/scripts/make-pkg.sh" "$STAGE" GLDI00001 "Gold Input" "$VERSION" GOLDINPUT0 "$PSB/out" 2>/tmp/make-pkg.err | tail -1)" || [ ! -f "$PKG" ]; then
+              echo "make-pkg.sh did not work, last lines:" >&2
+              tail -8 /tmp/make-pkg.err >&2 || true
+              echo "falling back to the plain OpenOrbis packaging" >&2
+              manual_pkg
           fi
           PEOF
             python3 - <<'PYEOF'
           p = 'app/build.sh'
           s = open(p).read().split('\n')
-          i = [k for k, l in enumerate(s) if l.startswith('PKG="$(NO_RIGHT_SPRX=1')]
-          if i:
-              s[i[0]] = open('/tmp/pkgblock.txt').read().rstrip('\n')
+          blk = open('/tmp/pkgblock.txt').read().rstrip('\n')
+          a = [k for k, l in enumerate(s) if l.startswith('# make-pkg.sh is picky')]
+          if a:
+              b = [k for k in range(a[0], len(s)) if s[k] == 'fi'][0]
+              s[a[0]:b + 1] = [blk]
+          else:
+              i = [k for k, l in enumerate(s) if l.startswith('PKG="$(NO_RIGHT_SPRX=1')]
+              if i:
+                  s[i[0]] = blk
           open(p, 'w').write('\n'.join(s))
           PYEOF
           fi
           bash -n app/build.sh
+          grep -c manual_pkg app/build.sh
 
       - name: Build the app package
         run: |
