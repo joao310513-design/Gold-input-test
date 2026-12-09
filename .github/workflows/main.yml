@@ -29,6 +29,18 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Normalize the version (must look like 00.10)
+        run: |
+          V="$KBM_APP_VERSION"
+          if [[ "$V" =~ ^([0-9]+)\.([0-9]+)$ ]]; then
+            V="$(printf '%02d.%02d' "$((10#${BASH_REMATCH[1]}))" "$((10#${BASH_REMATCH[2]}))")"
+          else
+            echo "::warning::version '$V' is not like NN.NN, using 00.10"
+            V="00.10"
+          fi
+          echo "KBM_APP_VERSION=$V" >> "$GITHUB_ENV"
+          echo "Version: $V"
+
       - name: Locate the project (folders or a zip in the repo root)
         run: |
           set -e
@@ -298,6 +310,17 @@ jobs:
           fi
           bash -n app/build.sh
           grep -c manual_pkg app/build.sh
+
+      - name: Install libssl 1.1 (the OpenOrbis PkgTool is built for .NET Core 3 and needs it)
+        run: |
+          set -e
+          for base in http://security.ubuntu.com/ubuntu/pool/main/o/openssl http://archive.ubuntu.com/ubuntu/pool/main/o/openssl; do
+            F="$(curl -fsSL "$base/" | grep -o 'libssl1\.1_[0-9][^"]*_amd64\.deb' | sort -uV | tail -n1 || true)"
+            if [ -n "$F" ] && curl -fsSL -o /tmp/libssl1.1.deb "$base/$F"; then echo "Got $F"; break; fi
+          done
+          [ -s /tmp/libssl1.1.deb ] || { echo "::error::could not download libssl1.1"; exit 1; }
+          sudo dpkg -i /tmp/libssl1.1.deb
+          ls -la /usr/lib/x86_64-linux-gnu/libssl.so.1.1
 
       - name: Build the app package
         run: |
