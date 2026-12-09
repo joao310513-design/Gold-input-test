@@ -313,13 +313,31 @@ jobs:
 
       - name: Install libssl 1.1 (the OpenOrbis PkgTool is built for .NET Core 3 and needs it)
         run: |
-          set -e
-          for base in http://security.ubuntu.com/ubuntu/pool/main/o/openssl http://archive.ubuntu.com/ubuntu/pool/main/o/openssl; do
-            F="$(curl -fsSL "$base/" | grep -o 'libssl1\.1_[0-9][^"]*_amd64\.deb' | sort -uV | tail -n1 || true)"
-            if [ -n "$F" ] && curl -fsSL -o /tmp/libssl1.1.deb "$base/$F"; then echo "Got $F"; break; fi
+          set +e
+          rm -f /tmp/libssl1.1_*.deb
+          cd /tmp
+          # 1) through apt: add Ubuntu 20.04 (focal) just long enough to download the package
+          for M in http://azure.archive.ubuntu.com/ubuntu http://archive.ubuntu.com/ubuntu http://mirrors.kernel.org/ubuntu; do
+            printf 'deb [trusted=yes] %s focal main\ndeb [trusted=yes] %s focal-updates main\ndeb [trusted=yes] %s focal-security main\n' "$M" "$M" "$M" | sudo tee /etc/apt/sources.list.d/focal-tmp.list >/dev/null
+            sudo apt-get update -o Dir::Etc::sourcelist=/etc/apt/sources.list.d/focal-tmp.list -o Dir::Etc::sourceparts=- -o APT::Get::List-Cleanup=0 >/tmp/apt-focal.log 2>&1
+            sudo apt-get download libssl1.1 >>/tmp/apt-focal.log 2>&1
+            ls /tmp/libssl1.1_*.deb >/dev/null 2>&1 && { echo "Got libssl1.1 from $M"; break; }
           done
-          [ -s /tmp/libssl1.1.deb ] || { echo "::error::could not download libssl1.1"; exit 1; }
-          sudo dpkg -i /tmp/libssl1.1.deb
+          sudo rm -f /etc/apt/sources.list.d/focal-tmp.list
+          # 2) direct download of known focal builds, in case apt could not get it
+          if ! ls /tmp/libssl1.1_*.deb >/dev/null 2>&1; then
+            for M in http://azure.archive.ubuntu.com/ubuntu http://archive.ubuntu.com/ubuntu http://security.ubuntu.com/ubuntu http://mirrors.kernel.org/ubuntu; do
+              for V in 1.1.1f-1ubuntu2.24 1.1.1f-1ubuntu2.23 1.1.1f-1ubuntu2.22 1.1.1f-1ubuntu2.21 1.1.1f-1ubuntu2.20 1.1.1f-1ubuntu2.19 1.1.1f-1ubuntu2.16 1.1.1f-1ubuntu2; do
+                curl -fsSL -o "/tmp/libssl1.1_${V}_amd64.deb" "$M/pool/main/o/openssl/libssl1.1_${V}_amd64.deb" && { echo "Got $V from $M"; break 2; }
+                rm -f "/tmp/libssl1.1_${V}_amd64.deb"
+              done
+            done
+          fi
+          if ! ls /tmp/libssl1.1_*.deb >/dev/null 2>&1; then
+            echo "::error::could not get libssl1.1"; tail -20 /tmp/apt-focal.log; exit 1
+          fi
+          set -e
+          sudo dpkg -i /tmp/libssl1.1_*.deb
           ls -la /usr/lib/x86_64-linux-gnu/libssl.so.1.1
 
       - name: Build the app package
