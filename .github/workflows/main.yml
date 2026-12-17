@@ -1,367 +1,359 @@
-name: Build Gold Input
 
-# Builds kbm.bin (the converter, PS4 Payload SDK) and the app package (ps4-kit),
-# and leaves GoldInput-vXX.YY.pkg as a downloadable artifact of the run.
-#
-# Repo layout it accepts, either:
-#   1) the project folders at the repo root (app/, kbm/, common/ ...), or
-#   2) a .zip of the project in the repo root (for example GoldInput-App.zip): it is extracted for you.
+name: Gold Input v00.11 - Full Reverse Engineering
 
 on:
   workflow_dispatch:
     inputs:
-      version:
-        description: "Version shown in the app and in the package name"
-        default: "00.10"
-  push:
-    branches: [main]
+      source_path:
+        description: "Caminho do PKG ou ZIP dentro do repositório"
+        required: true
+        default: "GoldInput-v00.11.pkg"
+      run_ghidra:
+        description: "Gerar pseudocódigo C e desassemblagem com Ghidra"
+        required: true
+        type: boolean
+        default: true
 
 permissions:
   contents: read
 
 jobs:
-  build:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 240
-    env:
-      KBM_APP_VERSION: ${{ inputs.version || '00.10' }}
-      PS4_KIT_REPO: https://github.com/iHaiDeeZ/ps4-kit
+  analyze:
+    name: Extrair, converter e analisar os binários
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+
     steps:
-      - uses: actions/checkout@v4
+      - name: Baixar o repositório
+        uses: actions/checkout@v4
 
-      - name: Normalize the version (must look like 00.10)
-        run: |
-          V="$KBM_APP_VERSION"
-          if [[ "$V" =~ ^([0-9]+)\.([0-9]+)$ ]]; then
-            V="$(printf '%02d.%02d' "$((10#${BASH_REMATCH[1]}))" "$((10#${BASH_REMATCH[2]}))")"
-          else
-            echo "::warning::version '$V' is not like NN.NN, using 00.10"
-            V="00.10"
-          fi
-          echo "KBM_APP_VERSION=$V" >> "$GITHUB_ENV"
-          echo "Version: $V"
-
-      - name: Locate the project (folders or a zip in the repo root)
-        run: |
-          set -e
-          if [ -f app/build.sh ] && [ -d kbm ]; then
-            ROOT="$PWD"
-          else
-            Z="$(ls -1 *.zip 2>/dev/null | head -n1 || true)"
-            [ -n "$Z" ] || { echo "::error::No app/ folder and no .zip in the repo root"; exit 1; }
-            mkdir -p _src && unzip -q -o "$Z" -d _src
-            B="$(find _src -type f -path '*/app/build.sh' | head -n1)"
-            [ -n "$B" ] || { echo "::error::app/build.sh not found inside $Z"; exit 1; }
-            ROOT="$(cd "$(dirname "$B")/.." && pwd)"
-          fi
-          echo "ROOT=$ROOT" >> "$GITHUB_ENV"
-          echo "Project root: $ROOT"
-          ls "$ROOT"
-
-      - name: Free disk space
-        run: |
-          sudo rm -rf /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/share/swift || true
-          df -h /
-
-      - uses: actions/setup-dotnet@v4
+      - name: Instalar Java para o Ghidra
+        uses: actions/setup-java@v4
         with:
-          dotnet-version: "8.0.x"
+          distribution: temurin
+          java-version: "21"
 
-      - name: Install build tools
+      - name: Instalar ferramentas do sistema
         run: |
           sudo apt-get update
-          sudo apt-get install -y build-essential cmake ninja-build git curl wget unzip zip python3 \
-            pacman-package-manager makepkg libarchive-tools autoconf libtool lsb-release software-properties-common gnupg
-          # clang 21 (the ps4-kit toolchain is clang 21 + libc++ 21)
-          wget -q https://apt.llvm.org/llvm.sh -O /tmp/llvm.sh
-          chmod +x /tmp/llvm.sh
-          sudo /tmp/llvm.sh 21
-          sudo apt-get install -y libc++-21-dev libc++abi-21-dev lld-21 libclang-rt-21-dev || true
-          echo "/usr/lib/llvm-21/bin" >> "$GITHUB_PATH"
+          sudo apt-get install -y binutils file jq unzip zip curl git python3
 
-      - name: Install the OpenOrbis toolchain (PacBrew, or the official release if PacBrew is down)
+      - name: Instalar Rust
+        if: endsWith(inputs.source_path, '.pkg')
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Extrair o PKG ou ZIP
         env:
-          GH_TOKEN: ${{ github.token }}
+          SOURCE_PATH: ${{ inputs.source_path }}
+        shell: bash
         run: |
-          set +e
-          printf '\n[pacbrew]\nSigLevel = Optional TrustAll\nServer = http://pacbrew.mydedibox.fr/packages/\n' | sudo tee -a /etc/pacman.conf
-          OK=0
-          if timeout 90 sudo pacman -Sy --noconfirm && timeout 900 sudo pacman -S --noconfirm ps4-openorbis ps4-openorbis-portlibs; then
-            OK=1
-            sudo chmod guo+x /opt/pacbrew/ps4/openorbis/ps4vars.sh
-            echo "OO_PS4_TOOLCHAIN=/opt/pacbrew/ps4/openorbis" >> "$GITHUB_ENV"
-            echo "Toolchain: PacBrew"
-          fi
-          if [ "$OK" != 1 ]; then
-            echo "::warning::PacBrew server not reachable, using the official OpenOrbis release instead"
-            set -e
-            mkdir -p /tmp/oo && cd /tmp/oo
-            gh release download --repo OpenOrbis/OpenOrbis-PS4-Toolchain --pattern '*.tar.gz' --dir /tmp/oo
-            ls -la /tmp/oo
-            sudo mkdir -p /opt/openorbis
-            sudo tar -xzf /tmp/oo/*.tar.gz -C /opt/openorbis
-            LIN="$(find /opt/openorbis -type d -path '*/bin/linux' | head -n1)"
-            [ -n "$LIN" ] || { echo "::error::bin/linux not found in the OpenOrbis tarball"; ls -R /opt/openorbis | head -50; exit 1; }
-            TC="$(dirname "$(dirname "$LIN")")"
-            sudo chmod -R a+rx "$LIN"
-            # same path PacBrew uses, so scripts that look there still find it
-            sudo mkdir -p /opt/pacbrew/ps4
-            sudo ln -sfn "$TC" /opt/pacbrew/ps4/openorbis
-            printf 'export OPENORBIS=%s\nexport OO_PS4_TOOLCHAIN=%s\nexport PATH="$OO_PS4_TOOLCHAIN/bin/linux:$PATH"\n' "$TC" "$TC" | sudo tee "$TC/ps4vars.sh" >/dev/null
-            echo "OO_PS4_TOOLCHAIN=$TC" >> "$GITHUB_ENV"
-            echo "OPENORBIS=$TC" >> "$GITHUB_ENV"
-            echo "Toolchain: official OpenOrbis at $TC"
-            # the ps4-kit toolchain file includes $OO_PS4_TOOLCHAIN/cmake/ps4.cmake, which only PacBrew's package ships:
-            # take it (and its vars) from PacBrew's GitHub repository
-            if [ ! -f "$TC/cmake/ps4.cmake" ]; then
-              git clone --depth 1 https://github.com/PacBrew/ps4-openorbis /tmp/pb-oo
-              P="$(find /tmp/pb-oo -type f -name ps4.cmake | head -n1)"
-              if [ -z "$P" ]; then
-                echo "::error::ps4.cmake not found in PacBrew/ps4-openorbis"
-                find /tmp/pb-oo -type f -not -path '*/.git/*' | head -80
-                exit 1
-              fi
-              echo "Using $P"
-              sudo mkdir -p "$TC/cmake"
-              sudo cp "$P" "$TC/cmake/ps4.cmake"
-              V="$(find /tmp/pb-oo -type f -name ps4vars.sh | head -n1)"
-              [ -z "$V" ] || sudo cp "$V" "$TC/ps4vars.sh"
-              # other files in the same folder as ps4.cmake (modules it may include)
-              for f in "$(dirname "$P")"/*; do
-                [ "$f" = "$P" ] || [ -e "$TC/cmake/$(basename "$f")" ] || sudo cp -r "$f" "$TC/cmake/" || true
-              done
-            fi
-            ls "$TC" "$TC/cmake"
-            head -40 "$TC/cmake/ps4.cmake"
-            # PacBrew's layout has the tools directly in $TC/bin (ps4.cmake calls $TC/bin/ld.lld); the official one keeps them in bin/linux
-            sudo mkdir -p "$TC/bin" "$TC/lib"
-            for f in "$TC"/bin/linux/*; do
-              [ -e "$TC/bin/$(basename "$f")" ] || sudo ln -s "$f" "$TC/bin/$(basename "$f")"
-            done
-            LLD="$(ls /usr/lib/llvm-21/bin/ld.lld 2>/dev/null || command -v ld.lld-21 || command -v ld.lld || true)"
-            [ -n "$LLD" ] || { echo "::error::ld.lld not found (lld-21 not installed)"; exit 1; }
-            sudo ln -sfn "$LLD" "$TC/bin/ld.lld"
-            # compiler-rt builtins the link line asks for (-lclang_rt.builtins-x86_64)
-            if [ ! -e "$TC/lib/libclang_rt.builtins-x86_64.a" ]; then
-              RB="$(find /usr/lib/llvm-21 -name 'libclang_rt.builtins-x86_64.a' | head -n1)"
-              [ -z "$RB" ] || sudo cp "$RB" "$TC/lib/libclang_rt.builtins-x86_64.a"
-            fi
-            # check everything the link line uses now, so any gap shows up in this log
-            for f in link.x lib/crt1.o lib/crti.o lib/crtn.o lib/libc.a lib/libclang_rt.builtins-x86_64.a bin/ld.lld; do
-              [ -e "$TC/$f" ] && echo "ok       $f" || echo "::warning::MISSING  $f"
-            done
-            ls "$TC/lib" | head -100
-            ls "$TC/bin" | head -50
+          set -euo pipefail
+
+          if [[ ! -f "$SOURCE_PATH" ]]; then
+            echo "Arquivo não encontrado: $SOURCE_PATH"
+            exit 1
           fi
 
-      - name: Build kbm.bin (the converter, PS4 Payload SDK)
-        run: |
-          set -e
-          git clone --depth 1 https://github.com/Scene-Collective/ps4-payload-sdk "$HOME/ps4-payload-sdk"
-          # use the clone itself as PS4SDK (its libPS4/include has ps4.h); find it instead of guessing
-          H="$(find "$HOME/ps4-payload-sdk" -name ps4.h -path '*/include/*' | head -n1)"
-          [ -n "$H" ] || { echo "::error::ps4.h not found in the payload SDK"; ls -R "$HOME/ps4-payload-sdk" | head -60; exit 1; }
-          LIBPS4="$(dirname "$(dirname "$H")")"
-          export PS4SDK="$(dirname "$LIBPS4")"
-          echo "PS4SDK=$PS4SDK  LIBPS4=$LIBPS4"
-          make -C "$LIBPS4"
-          ls -la "$LIBPS4"/libPS4.a "$LIBPS4"/crt0.s "$LIBPS4"/linker.x
-          cd "$ROOT/kbm"
-          make
-          ls -la kbm.bin
+          STAGE="$RUNNER_TEMP/goldinput_stage"
+          mkdir -p "$STAGE" analysis/extracted
 
-      - name: Get ps4-kit
-        id: kit
-        run: |
-          git clone --depth 1 "$PS4_KIT_REPO" "$HOME/ps4-kit-src"
-          echo "sha=$(git -C "$HOME/ps4-kit-src" rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          case "${SOURCE_PATH,,}" in
+            *.pkg)
+              cargo install --git https://github.com/paulomanrique/ps4-pkg-extractor.git --locked
+              pkgextract "$SOURCE_PATH" -o "$STAGE/pkg"
+              ;;
+            *.zip)
+              unzip -q "$SOURCE_PATH" -d "$STAGE/outer"
 
-      - name: Cache the ps4-kit build tree (sysroot)
-        uses: actions/cache@v4
-        with:
-          path: ~/ps4kit-build
-          key: ps4kit-build-${{ steps.kit.outputs.sha }}
+              while IFS= read -r -d '' nested_zip; do
+                nested_name="$(basename "${nested_zip%.zip}")"
+                mkdir -p "$STAGE/nested_$nested_name"
+                unzip -oq "$nested_zip" -d "$STAGE/nested_$nested_name"
+              done < <(find "$STAGE/outer" -type f -name '*.zip' -print0)
+              ;;
+            *)
+              echo "Formato não suportado."
+              exit 1
+              ;;
+          esac
 
-      - name: Download the prebuilt sysroot (libc++ 21 for OpenOrbis, from the SMW PS4 SDK release)
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -e
-          sudo apt-get install -y zstd xz-utils
-          mkdir -p /tmp/sdk /tmp/sdkx
-          gh release download sdk-1 --repo iHaiDeeZ/SMW --dir /tmp/sdk
-          ls -la /tmp/sdk
-          sha256sum /tmp/sdk/* || true
-          # each asset is an archive, or one piece of a split archive: extract the first kind, join the second
-          PARTS=()
-          for p in $(ls -1 /tmp/sdk/* | sort); do
-            case "$p" in *.txt|*.md|*.sha256) continue;; esac
-            if tar -tf "$p" >/dev/null 2>&1; then tar -xf "$p" -C /tmp/sdkx
-            elif unzip -tq "$p" >/dev/null 2>&1; then unzip -q "$p" -d /tmp/sdkx
-            else PARTS+=("$p"); fi
-          done
-          if [ ${#PARTS[@]} -gt 0 ]; then
-            cat "${PARTS[@]}" > /tmp/sdk-joined
-            tar -xf /tmp/sdk-joined -C /tmp/sdkx
-            rm -f /tmp/sdk-joined
+          APP_FILE="$(find "$STAGE" -type f -name 'goldinput_loader.prx' -print -quit || true)"
+
+          if [[ -z "$APP_FILE" ]]; then
+            echo "goldinput_loader.prx não encontrado."
+            find "$STAGE" -maxdepth 5 -type f | head -200
+            exit 1
           fi
-          S="$(find /tmp/sdkx -maxdepth 4 -type d -name sysroot | head -n1)"
-          [ -n "$S" ] || { echo "::error::no sysroot/ folder in the SDK release"; ls -R /tmp/sdkx | head -60; exit 1; }
-          echo "SEED_SYSROOT=$S" >> "$GITHUB_ENV"
-          echo "Sysroot: $S"
-          du -sh "$S"
 
-      - name: Set up ps4-kit (toolchain and sysroot; no Mesa, the app draws on the CPU)
-        run: |
-          set -e -o pipefail
-          bash "$HOME/ps4-kit-src/scripts/seed-build-tree.sh" 2>&1 | tee "$HOME/seed.log"
-          # the app's build.sh looks for the kit in ~/ps4-kit
-          [ -e "$HOME/ps4-kit" ] || ln -s "$HOME/ps4-kit-src" "$HOME/ps4-kit"
-          ls "$HOME/ps4-kit"
+          APP_DIR="$(dirname "$APP_FILE")"
+          cp -a "$APP_DIR/." analysis/extracted/
 
-      - name: Add the JIT stubs the linker asked for (older zips don't have them)
+          find analysis/extracted -type f -printf '%P\n' | sort > analysis/file-list.txt
+
+      - name: Converter SELF/PRX em ELF e gerar análise estática
+        shell: bash
         run: |
-          set -e
-          cd "$ROOT"
-          if [ ! -f app/src/jit_stubs.c ]; then
-            cat > app/src/jit_stubs.c <<'CEOF'
-          /* OpenOrbis' libkernel stubs don't list these two; ps4-kit's runtime references them. The app never runs JIT code. */
-          #include <stddef.h>
-          #define JIT_STUB_ERROR (-2147352575)
-          __attribute__((weak)) int sceKernelJitCreateSharedMemory(int flags, size_t size, int protection, int *handle) {
-              (void)flags; (void)size; (void)protection;
-              if (handle) *handle = -1;
-              return JIT_STUB_ERROR;
+          set -euo pipefail
+          mkdir -p analysis/elf analysis/static analysis/logs analysis/metadata
+
+          git clone --depth 1 https://github.com/SocraticBliss/ps4_unfself.git "$RUNNER_TEMP/ps4_unfself"
+          UNFSELF="$RUNNER_TEMP/ps4_unfself/ps4_unfself.py"
+
+          printf 'Arquivo\tFormato\tResultado\n' > analysis/metadata/conversion.tsv
+
+          while IFS= read -r -d '' original; do
+            magic="$(od -An -N4 -tx1 "$original" | tr -d ' \n')"
+            relative="${original#analysis/extracted/}"
+            safe_name="$(printf '%s' "$relative" | sed 's#[/ ]#__#g' | tr -cd 'A-Za-z0-9._-')"
+            output="analysis/elf/${safe_name}.elf"
+            log="analysis/logs/${safe_name}.unfself.log"
+
+            case "$magic" in
+              7f454c46)
+                cp "$original" "$output"
+                printf '%s\tELF\tCopiado sem conversão\n' "$relative" >> analysis/metadata/conversion.tsv
+                ;;
+              4f153d1d)
+                temp_dir="$(mktemp -d)"
+                cp "$original" "$temp_dir/input.self"
+
+                if (cd "$temp_dir" && python3 "$UNFSELF" input.self) > "$GITHUB_WORKSPACE/$log" 2>&1; then
+                  if [[ -s "$temp_dir/input.elf" ]] && [[ "$(od -An -N4 -tx1 "$temp_dir/input.elf" | tr -d ' \n')" == "7f454c46" ]]; then
+                    cp "$temp_dir/input.elf" "$output"
+                    printf '%s\tPS4 SELF\tConvertido para ELF\n' "$relative" >> analysis/metadata/conversion.tsv
+                  else
+                    printf '%s\tPS4 SELF\tConversão não gerou ELF válido\n' "$relative" >> analysis/metadata/conversion.tsv
+                  fi
+                else
+                  printf '%s\tPS4 SELF\tFalha na conversão; ver log\n' "$relative" >> analysis/metadata/conversion.tsv
+                fi
+
+                rm -rf "$temp_dir"
+                ;;
+            esac
+          done < <(find analysis/extracted -type f -print0)
+
+          if ! find analysis/elf -type f -name '*.elf' -print -quit | grep -q .; then
+            echo "Nenhum ELF foi produzido."
+          fi
+
+          while IFS= read -r -d '' elf; do
+            name="$(basename "$elf")"
+
+            strings -a -n 4 "$elf" > "analysis/static/${name}.strings.txt" || true
+
+            grep -Ein -C 3 'mouse|procon|usb|hid|input|pointer|deadzone|sensitiv|stick|sceUsbd|interrupttransfer|controltransfer' \
+              "analysis/static/${name}.strings.txt" > "analysis/static/${name}.mouse-usb-hits.txt" || true
+
+            readelf -W -a "$elf" > "analysis/static/${name}.readelf.txt" 2>&1 || true
+
+            objdump -d -Mintel "$elf" > "analysis/static/${name}.disassembly.txt" 2>&1 || true
+
+            file "$elf" >> analysis/metadata/file-types.txt
+
+          done < <(find analysis/elf -type f -name '*.elf' -print0)
+
+      - name: Baixar Ghidra oficial
+        if: inputs.run_ghidra
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          RELEASE_JSON="$RUNNER_TEMP/ghidra-release.json"
+
+          curl -fsSL https://api.github.com/repos/NationalSecurityAgency/ghidra/releases/latest -o "$RELEASE_JSON"
+
+          GHIDRA_URL="$(jq -r '.assets[] | select((.name | startswith("ghidra_")) and (.name | endswith(".zip"))) | .browser_download_url' "$RELEASE_JSON" | head -n 1)"
+
+          if [[ -z "$GHIDRA_URL" || "$GHIDRA_URL" == "null" ]]; then
+            echo "Não encontrei o ZIP oficial do Ghidra."
+            exit 1
+          fi
+
+          curl -fL --retry 3 "$GHIDRA_URL" -o "$RUNNER_TEMP/ghidra.zip"
+
+          mkdir -p "$RUNNER_TEMP/ghidra"
+          unzip -q "$RUNNER_TEMP/ghidra.zip" -d "$RUNNER_TEMP/ghidra"
+
+          GHIDRA_HOME="$(find "$RUNNER_TEMP/ghidra" -mindepth 1 -maxdepth 1 -type d -name 'ghidra_*' -print -quit)"
+
+          if [[ -z "$GHIDRA_HOME" ]]; then
+            echo "Pasta do Ghidra não encontrada."
+            exit 1
+          fi
+
+          echo "GHIDRA_HOME=$GHIDRA_HOME" >> "$GITHUB_ENV"
+
+          mkdir -p analysis/scripts analysis/decompiled analysis/ghidra-logs
+
+      - name: Criar script de exportação do pseudocódigo
+        if: inputs.run_ghidra
+        shell: bash
+        run: |
+          cat > analysis/scripts/ExportDecompiler.java <<'JAVA'
+          import ghidra.app.decompiler.DecompInterface;
+          import ghidra.app.decompiler.DecompileResults;
+          import ghidra.app.script.GhidraScript;
+          import ghidra.program.model.listing.Function;
+          import ghidra.program.model.listing.FunctionIterator;
+          import ghidra.program.model.listing.Instruction;
+          import ghidra.program.model.listing.InstructionIterator;
+          import java.io.File;
+          import java.io.FileOutputStream;
+          import java.io.OutputStreamWriter;
+          import java.io.PrintWriter;
+          import java.nio.charset.StandardCharsets;
+
+          public class ExportDecompiler extends GhidraScript {
+
+              private PrintWriter writer(File file) throws Exception {
+                  return new PrintWriter(new OutputStreamWriter(
+                      new FileOutputStream(file), StandardCharsets.UTF_8));
+              }
+
+              @Override
+              public void run() throws Exception {
+                  String[] args = getScriptArgs();
+
+                  if (args.length < 1) {
+                      printerr("Informe a pasta de saída.");
+                      return;
+                  }
+
+                  String programName = currentProgram.getName().replaceAll("[^A-Za-z0-9._-]", "_");
+
+                  File outDir = new File(args[0], programName);
+
+                  if (!outDir.exists() && !outDir.mkdirs()) {
+                      throw new Exception("Não foi possível criar a pasta.");
+                  }
+
+                  DecompInterface decompiler = new DecompInterface();
+
+                  decompiler.toggleCCode(true);
+                  decompiler.toggleSyntaxTree(false);
+                  decompiler.setSimplificationStyle("decompile");
+
+                  if (!decompiler.openProgram(currentProgram)) {
+                      throw new Exception("Ghidra não conseguiu abrir o programa.");
+                  }
+
+                  int total = 0;
+                  int ok = 0;
+
+                  try (PrintWriter c = writer(new File(outDir, "pseudocode.c"));
+                       PrintWriter functions = writer(new File(outDir, "functions.txt"))) {
+
+                      FunctionIterator iterator =
+                          currentProgram.getFunctionManager().getFunctions(true);
+
+                      while (iterator.hasNext() && !monitor.isCancelled()) {
+
+                          Function function = iterator.next();
+                          total++;
+
+                          functions.println(
+                              function.getEntryPoint() + "\t" + function.getName());
+
+                          c.println("\n/* ------------------------------------------------------------ */");
+                          c.println("/* " + function.getName() + " @ " + function.getEntryPoint() + " */");
+                          c.println("/* ------------------------------------------------------------ */");
+
+                          DecompileResults result =
+                              decompiler.decompileFunction(function, 120, monitor);
+
+                          if (result != null &&
+                              result.decompileCompleted() &&
+                              result.getDecompiledFunction() != null) {
+
+                              c.println(result.getDecompiledFunction().getC());
+                              ok++;
+
+                          } else {
+
+                              c.println("/* Falha ao decompilar: " +
+                                  (result == null ? "sem resultado" :
+                                  result.getErrorMessage()) + " */");
+                          }
+                      }
+                  }
+
+                  try (PrintWriter asm = writer(new File(outDir, "disassembly.asm"))) {
+
+                      InstructionIterator instructions =
+                          currentProgram.getListing().getInstructions(true);
+
+                      while (instructions.hasNext() && !monitor.isCancelled()) {
+                          Instruction instruction = instructions.next();
+                          asm.println(instruction.getAddress() + ":\t" + instruction.toString());
+                      }
+                  }
+
+                  try (PrintWriter summary =
+                      writer(new File(outDir, "decompilation-summary.txt"))) {
+
+                      summary.println("Programa: " + currentProgram.getName());
+                      summary.println("Arquitetura: " + currentProgram.getLanguageID());
+                      summary.println("Funções encontradas: " + total);
+                      summary.println("Funções decompiladas: " + ok);
+                      summary.println("Saída: pseudocódigo reconstruído, não fonte original.");
+                  }
+
+                  decompiler.dispose();
+
+                  println("Exportadas " + ok + " de " + total + " funções.");
+              }
           }
-          __attribute__((weak)) int sceKernelJitCreateAliasOfSharedMemory(int handle, int protection, int *alias_handle) {
-              (void)handle; (void)protection;
-              if (alias_handle) *alias_handle = -1;
-              return JIT_STUB_ERROR;
-          }
-          CEOF
-            sed -i 's/^          //' app/src/jit_stubs.c
-          fi
-          grep -q jit_stubs.c app/CMakeLists.txt || sed -i 's#src/gfx.cpp)#src/gfx.cpp src/jit_stubs.c)#' app/CMakeLists.txt
-          grep -n add_executable app/CMakeLists.txt
+          JAVA
 
-      - name: Packaging fallback for app/build.sh (older zips don't have it)
+      - name: Executar análise e decompilação no Ghidra
+        if: inputs.run_ghidra
+        shell: bash
         run: |
-          set -e
-          cd "$ROOT"
-          if ! grep -q manual_pkg app/build.sh; then
-            cat > /tmp/pkgblock.txt <<'PEOF'
-          # Packaging: use ps4-kit's make-pkg.sh; if the toolchain's create-gp4 is the older OpenOrbis one (no -path),
-          # fall back to the plain OpenOrbis flow (PkgTool.Core sfo_* + create-gp4 --files + pkg_build).
-          manual_pkg() {
-              local TC_ROOT="${OO_PS4_TOOLCHAIN:-${OPENORBIS:-/opt/pacbrew/ps4/openorbis}}"
-              local TCB="$TC_ROOT/bin/linux"
-              local CID="IV0000-GLDI00001_00-GOLDINPUT0000000"
-              local PT="$TCB/PkgTool.Core"
-              [ -f "$PT" ] || PT="$(find "$TC_ROOT" -name PkgTool.Core -type f 2>/dev/null | head -n1)"
-              [ -n "$PT" ] || { echo "PkgTool.Core not found in $TC_ROOT" >&2; return 1; }
-              export DOTNET_SYSTEM_GLOBALIZATION_INVARIANT=1 DOTNET_ROLL_FORWARD=Major
-              mkdir -p "$PSB/out"
-              rm -f "$PSB/out/$CID.pkg"
-              (
-                  set -e
-                  cd "$STAGE"
-                  rm -f pkg.gp4 sce_sys/param.sfo
-                  "$PT" sfo_new sce_sys/param.sfo
-                  sfo() { "$PT" sfo_setentry sce_sys/param.sfo "$@"; }
-                  sfo APP_TYPE --type Integer --maxsize 4 --value 1
-                  sfo APP_VER --type Utf8 --maxsize 8 --value "$VERSION"
-                  sfo ATTRIBUTE --type Integer --maxsize 4 --value 0
-                  sfo CATEGORY --type Utf8 --maxsize 4 --value "gd"
-                  sfo CONTENT_ID --type Utf8 --maxsize 48 --value "$CID"
-                  sfo DOWNLOAD_DATA_SIZE --type Integer --maxsize 4 --value 0
-                  sfo SYSTEM_VER --type Integer --maxsize 4 --value 0
-                  sfo TITLE --type Utf8 --maxsize 128 --value "Gold Input"
-                  sfo TITLE_ID --type Utf8 --maxsize 12 --value "GLDI00001"
-                  sfo VERSION --type Utf8 --maxsize 8 --value "$VERSION"
-                  FILES="$(find . -type f ! -name pkg.gp4 | sed 's|^\./||' | sort | tr '\n' ' ')"
-                  "$TCB/create-gp4" -out pkg.gp4 --content-id="$CID" --files "$FILES"
-                  "$PT" pkg_build pkg.gp4 "$PSB/out"
-              ) >&2 || return 1
-              PKG="$PSB/out/$CID.pkg"
-              [ -f "$PKG" ] || { echo "pkg_build did not produce $PKG" >&2; ls -la "$PSB/out" >&2; return 1; }
-          }
-          PKG=""
-          if ! PKG="$(NO_RIGHT_SPRX=1 bash "$PS4_KIT/scripts/make-pkg.sh" "$STAGE" GLDI00001 "Gold Input" "$VERSION" GOLDINPUT0 "$PSB/out" 2>/tmp/make-pkg.err | tail -1)" || [ ! -f "$PKG" ]; then
-              echo "make-pkg.sh did not work, last lines:" >&2
-              tail -8 /tmp/make-pkg.err >&2 || true
-              echo "falling back to the plain OpenOrbis packaging" >&2
-              manual_pkg
-          fi
-          PEOF
-            python3 - <<'PYEOF'
-          p = 'app/build.sh'
-          s = open(p).read().split('\n')
-          blk = open('/tmp/pkgblock.txt').read().rstrip('\n')
-          a = [k for k, l in enumerate(s) if l.startswith('# make-pkg.sh is picky')]
-          if a:
-              b = [k for k in range(a[0], len(s)) if s[k] == 'fi'][0]
-              s[a[0]:b + 1] = [blk]
-          else:
-              i = [k for k, l in enumerate(s) if l.startswith('PKG="$(NO_RIGHT_SPRX=1')]
-              if i:
-                  s[i[0]] = blk
-          open(p, 'w').write('\n'.join(s))
-          PYEOF
-          fi
-          bash -n app/build.sh
-          grep -c manual_pkg app/build.sh
+          set -u
 
-      - name: Install libssl 1.1 (the OpenOrbis PkgTool is built for .NET Core 3 and needs it)
+          mkdir -p analysis/decompiled analysis/ghidra-logs "$RUNNER_TEMP/ghidra-projects"
+
+          found=0
+
+          while IFS= read -r -d '' elf; do
+            found=1
+
+            filename="$(basename "$elf")"
+            project="GI_$(printf '%s' "$filename" | tr -cd 'A-Za-z0-9_')"
+            log="analysis/ghidra-logs/${filename}.log"
+
+            echo "Analisando $filename com Ghidra..."
+
+            "$GHIDRA_HOME/support/analyzeHeadless" \
+              "$RUNNER_TEMP/ghidra-projects" "$project" \
+              -import "$elf" -overwrite \
+              -scriptPath "$GITHUB_WORKSPACE/analysis/scripts" \
+              -postScript ExportDecompiler.java "$GITHUB_WORKSPACE/analysis/decompiled" \
+              -analysisTimeoutPerFile 600 -max-cpu 2 > "$log" 2>&1 || {
+                echo "Erro em $filename. Consulte $log."
+              }
+
+          done < <(find analysis/elf -type f -name '*.elf' -print0)
+
+          if [[ "$found" -eq 0 ]]; then
+            echo "Nenhum ELF disponível para o Ghidra."
+          fi
+
+      - name: Criar ZIP final
+        if: always()
         run: |
-          set +e
-          rm -f /tmp/libssl1.1_*.deb
-          cd /tmp
-          # 1) through apt: add Ubuntu 20.04 (focal) just long enough to download the package
-          for M in http://azure.archive.ubuntu.com/ubuntu http://archive.ubuntu.com/ubuntu http://mirrors.kernel.org/ubuntu; do
-            printf 'deb [trusted=yes] %s focal main\ndeb [trusted=yes] %s focal-updates main\ndeb [trusted=yes] %s focal-security main\n' "$M" "$M" "$M" | sudo tee /etc/apt/sources.list.d/focal-tmp.list >/dev/null
-            sudo apt-get update -o Dir::Etc::sourcelist=/etc/apt/sources.list.d/focal-tmp.list -o Dir::Etc::sourceparts=- -o APT::Get::List-Cleanup=0 >/tmp/apt-focal.log 2>&1
-            sudo apt-get download libssl1.1 >>/tmp/apt-focal.log 2>&1
-            ls /tmp/libssl1.1_*.deb >/dev/null 2>&1 && { echo "Got libssl1.1 from $M"; break; }
-          done
-          sudo rm -f /etc/apt/sources.list.d/focal-tmp.list
-          # 2) direct download of known focal builds, in case apt could not get it
-          if ! ls /tmp/libssl1.1_*.deb >/dev/null 2>&1; then
-            for M in http://azure.archive.ubuntu.com/ubuntu http://archive.ubuntu.com/ubuntu http://security.ubuntu.com/ubuntu http://mirrors.kernel.org/ubuntu; do
-              for V in 1.1.1f-1ubuntu2.24 1.1.1f-1ubuntu2.23 1.1.1f-1ubuntu2.22 1.1.1f-1ubuntu2.21 1.1.1f-1ubuntu2.20 1.1.1f-1ubuntu2.19 1.1.1f-1ubuntu2.16 1.1.1f-1ubuntu2; do
-                curl -fsSL -o "/tmp/libssl1.1_${V}_amd64.deb" "$M/pool/main/o/openssl/libssl1.1_${V}_amd64.deb" && { echo "Got $V from $M"; break 2; }
-                rm -f "/tmp/libssl1.1_${V}_amd64.deb"
-              done
-            done
+          if [[ -d analysis ]]; then
+            zip -qr GoldInput-v00.11-reverso.zip analysis
           fi
-          if ! ls /tmp/libssl1.1_*.deb >/dev/null 2>&1; then
-            echo "::error::could not get libssl1.1"; tail -20 /tmp/apt-focal.log; exit 1
-          fi
-          set -e
-          sudo dpkg -i /tmp/libssl1.1_*.deb
-          ls -la /usr/lib/x86_64-linux-gnu/libssl.so.1.1
 
-      - name: Build the app package
-        run: |
-          set -e
-          cd "$ROOT"
-          bash app/build.sh
-          ls -la out
-
-      - name: Upload the package
-        uses: actions/upload-artifact@v4
-        with:
-          name: GoldInput-pkg
-          path: |
-            ${{ env.ROOT }}/out/GoldInput-v*.pkg
-            ${{ env.ROOT }}/kbm/kbm.bin
-          if-no-files-found: error
-
-      - name: Upload build logs
+      - name: Publicar os resultados
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: build-logs
+          name: GoldInput-v00.11-engenharia-reversa
           path: |
-            ~/ps4kit-build/logs/*.log
-            ~/seed.log
-          if-no-files-found: ignore
+            analysis/
+            GoldInput-v00.11-reverso.zip
+          if-no-files-found: warn
+          retention-days: 14
